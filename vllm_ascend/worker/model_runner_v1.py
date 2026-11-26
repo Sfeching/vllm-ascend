@@ -163,12 +163,15 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_la
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import (
     CopySfaRequestStates,
 )
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.packed_c8_faults import PackedC8FaultReceipt
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     allocate_kv_offload_topk_profile_buffers,
+    allocate_packed_kv_cache_for_sparse_kv_offload,
     get_sparse_kv_offload_manager,
     init_sparse_kv_offload_manager,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
+    reshape_packed_kv_cache_for_sparse_kv_offload,
     update_sparse_kv_offload_metadata,
 )
 from vllm_ascend.eplb.adaptor.vllm_adaptor import VllmEplbAdaptor
@@ -366,6 +369,25 @@ class ExecuteModelState(NamedTuple):
     ec_connector_output: "ECConnectorOutput | None"
     cudagraph_stats: CUDAGraphStat | None
     batch_desc: BatchDescriptor
+
+
+class PackedC8CheckedModelRunnerOutput(AsyncModelRunnerOutput):
+    """Keep one output's fault receipt independent of subsequent model steps."""
+
+    def __init__(self, output: AsyncModelRunnerOutput, receipt: PackedC8FaultReceipt):
+        self.output = output
+        self.receipt = receipt
+
+    def get_output(self) -> ModelRunnerOutput:
+        try:
+            self.receipt.check()
+        except BaseException:
+            # The receipt copy precedes token/logprob DMA on the copy stream.
+            # Rejection must retire the later copy before releasing its owner;
+            # parsing get_output() would mutate the output with invalid tokens.
+            self.output.async_copy_ready_event.synchronize()
+            raise
+        return self.output.get_output()
 
 
 class NPUModelRunner(GPUModelRunner):
@@ -682,6 +704,7 @@ class NPUModelRunner(GPUModelRunner):
         self.sparse_kv_offload_config = self.ascend_config.sparse_kv_offload_config
         self.sparse_kv_offload_enabled = self.sparse_kv_offload_config.enabled
         self.sparse_kv_offload_manager = None
+        self._packed_c8_draft_fault_receipt: PackedC8FaultReceipt | None = None
         self.tp_rank = get_tensor_model_parallel_rank() if model_parallel_is_initialized() else 0
 
         # Per-request metadata consumed by the Sparse KV offload resident LRU.
@@ -2199,8 +2222,15 @@ class NPUModelRunner(GPUModelRunner):
             else:
                 self.draft_token_ids_cpu[:num_reqs, :num_spec_tokens] = 0
             self.draft_token_ids_event.record()
+            manager = self.sparse_kv_offload_manager
+            if manager is not None and hasattr(manager, "packed_fault_state"):
+                # A fresh event belongs to this output, unlike the native
+                # reusable draft event that can be recorded by the next step.
+                self._packed_c8_draft_copy_event = torch.npu.Event()
+                self._packed_c8_draft_copy_event.record()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
+        self._check_packed_c8_draft_faults()
         out = super().take_draft_token_ids()
         if out is None:
             return None
@@ -2222,6 +2252,29 @@ class NPUModelRunner(GPUModelRunner):
             ],
         )
         return cut_tokens
+
+    def _check_packed_c8_draft_faults(self) -> None:
+        receipt = self._packed_c8_draft_fault_receipt
+        if receipt is not None:
+            receipt.check()
+
+    def _snapshot_packed_c8_faults(self) -> PackedC8FaultReceipt | None:
+        manager = self.sparse_kv_offload_manager
+        if manager is None or not hasattr(manager, "packed_fault_state"):
+            return None
+        draft_event = getattr(self, "_packed_c8_draft_copy_event", None)
+        receipt = manager.packed_fault_state.snapshot(
+            tp_group=manager.tp_group,
+            owners=(
+                manager, *manager.packed_cache_handles.values(), *manager.packed_caches_cpu,
+                getattr(self, "_draft_token_ids", None), getattr(self, "draft_token_ids_cpu", None),
+            ),
+            copy_stream=self.async_output_copy_stream if self.use_async_scheduling else None,
+            rejection_ready_events=(draft_event,) if draft_event is not None else (),
+        )
+        self._packed_c8_draft_copy_event = None
+        self._packed_c8_draft_fault_receipt = receipt
+        return receipt
 
     @torch.inference_mode()
     def execute_model(
@@ -2352,6 +2405,11 @@ class NPUModelRunner(GPUModelRunner):
                 self._start_dump_data(scheduled_tokens = scheduler_output.num_scheduled_tokens)
                 num_scheduled_tokens_np = np.array(tokens, dtype=np.int32)
                 max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
+                if (
+                    self.sparse_kv_offload_manager is not None
+                    and hasattr(self.sparse_kv_offload_manager, "packed_fault_state")
+                ):
+                    self.sparse_kv_offload_manager.packed_fault_state.begin_step()
                 (
                     logits_indices,
                     spec_decode_metadata,
@@ -2620,6 +2678,9 @@ class NPUModelRunner(GPUModelRunner):
                     self._finalize_dump_data()
                     if self.dynamic_eplb:
                         self.eplb_updator.forward_end(self.eplb_heat_collection_status)
+                    receipt = self._snapshot_packed_c8_faults()
+                    if receipt is not None:
+                        receipt.check()
                     return hidden_states
                 if self.is_pooling_model:
                     # Return the pooling output.
@@ -2628,6 +2689,9 @@ class NPUModelRunner(GPUModelRunner):
                     )
                     output.kv_connector_output = kv_connector_output
                     self._finalize_dump_data()
+                    receipt = self._snapshot_packed_c8_faults()
+                    if receipt is not None:
+                        receipt.check()
                     return output
 
                 sample_hidden_states = hidden_states[logits_indices]
@@ -2845,7 +2909,10 @@ class NPUModelRunner(GPUModelRunner):
                 sample_hidden_states,
                 batch_desc,
             )
-            self._copy_draft_token_ids_to_cpu(scheduler_output)
+            if isinstance(self._draft_token_ids, torch.Tensor) and self._draft_token_ids.shape[-1] == 0:
+                self._draft_token_ids = None
+            if self._draft_token_ids is not None:
+                self._copy_draft_token_ids_to_cpu(scheduler_output)
 
         output_spec_token_ids = None
         use_padded_batch = False
@@ -2922,6 +2989,9 @@ class NPUModelRunner(GPUModelRunner):
                         for req_id in req_ids_output_copy
                     ]
 
+        # All target and MTP forwards are submitted before this independent
+        # snapshot. No host read or collective runs inside the model graph.
+        packed_fault_receipt = self._snapshot_packed_c8_faults()
         model_runner_output = ModelRunnerOutput(
             req_ids=req_ids_output_copy,
             req_id_to_index=req_id_to_index_output_copy,
@@ -2950,6 +3020,8 @@ class NPUModelRunner(GPUModelRunner):
                 self._update_states_after_model_execute(sampler_output.sampled_token_ids, scheduler_output)
 
         if not self.use_async_scheduling:
+            if packed_fault_receipt is not None:
+                packed_fault_receipt.check()
             return model_runner_output
 
         # R3 is served by the V2 runner through vLLM's AuxOutput connector.
@@ -2966,6 +3038,8 @@ class NPUModelRunner(GPUModelRunner):
             async_output.sampled_token_ids_cpu,
             async_output.async_copy_ready_event,
         )
+        if packed_fault_receipt is not None:
+            return PackedC8CheckedModelRunnerOutput(async_output, packed_fault_receipt)
         return async_output
 
     # overwrite _sample for lmhead_tp_enable and need_accepted_tokens
@@ -4327,21 +4401,27 @@ class NPUModelRunner(GPUModelRunner):
 
     def profile_run(self) -> None:
         self.eplb_warmup()
+        topk_profile_buffers = None
         if self.sparse_kv_offload_enabled:
-            allocate_kv_offload_topk_profile_buffers(
+            topk_profile_buffers = allocate_kv_offload_topk_profile_buffers(
                 getattr(self, "kv_cache_spec", None) or self.get_kv_cache_spec(),
                 self.vllm_config,
                 self.sparse_kv_offload_config,
             )
 
-        mc2_tokens_capacity = get_mc2_tokens_capacity()
-        if self.max_num_tokens > mc2_tokens_capacity and select_moe_comm_method(
-            mc2_tokens_capacity, self.vllm_config
-        ) in {MoECommType.MC2, MoECommType.FUSED_MC2}:
-            # Use a call-scoped bypass because skip_compiled would require runner-specific ForwardContext plumbing.
-            with disable_compilation(self.get_model()):
-                self._dummy_run(mc2_tokens_capacity, with_prefill=True, is_profile=True)
-        super().profile_run()
+        try:
+            mc2_tokens_capacity = get_mc2_tokens_capacity()
+            if self.max_num_tokens > mc2_tokens_capacity and select_moe_comm_method(
+                mc2_tokens_capacity, self.vllm_config
+            ) in {MoECommType.MC2, MoECommType.FUSED_MC2}:
+                # Use a call-scoped bypass because skip_compiled would require runner-specific ForwardContext plumbing.
+                with disable_compilation(self.get_model()):
+                    self._dummy_run(mc2_tokens_capacity, with_prefill=True, is_profile=True)
+            super().profile_run()
+        finally:
+            # Include hot storage in the peak while measuring, then release
+            # this scratch allocation before the real cache is initialized.
+            del topk_profile_buffers
 
     def eplb_warmup(self):
         if self.dynamic_eplb and not self.is_eplb_warmuped:
@@ -5003,6 +5083,13 @@ class NPUModelRunner(GPUModelRunner):
 
         return dsa_k_tensor, dsa_k_scale_tensor
 
+    def _allocate_packed_c8_offload_layer(self, layer_name, spec, num_blocks):
+        layer = self.compilation_config.static_forward_context[layer_name]
+        return allocate_packed_kv_cache_for_sparse_kv_offload(
+            spec, layer.impl, num_blocks, self.tp_rank, self.vllm_config,
+            self.sparse_kv_offload_config, self._allocate_int8_cache_tensor,
+        )
+
     def _allocate_kv_cache_tensors(self, kv_cache_config: KVCacheConfig) -> dict[str, torch.Tensor]:
         """
         Initializes the KV cache buffer with the correct size. The buffer needs
@@ -5304,6 +5391,11 @@ class NPUModelRunner(GPUModelRunner):
                         scale_tensor_size = None
                     # Layerwise reuse allocates the representative once.
                     for layer_name_inner in allocation_layers:
+                        if (
+                            not isinstance(layer_kv_cache_spec[layer_name_inner], AscendSFAIndexerCacheSpec)
+                            or layer_name_inner in kv_cache_raw_tensors
+                        ):
+                            continue
                         if scale_tensor_size is not None:
                             kv_cache_raw_tensors[layer_name_inner] = self._allocate_sparse_c8_indexer_tensors(
                                 dsa_k_tensor_size=k_tensor_size,
@@ -5370,9 +5462,14 @@ class NPUModelRunner(GPUModelRunner):
                         v_tensor_size = int(kv_cache_tensor_size // v_tensor_split_factor)
                     if self.sparse_kv_offload_enabled:
                         assert self.use_sparse, "Sparse KV offload only support sparse attention."
-                        assert not current_packed_sfa_main_cache, (
-                            "Sparse KV offload do not support a packed SFA main cache."
-                        )
+                        if current_packed_sfa_main_cache:
+                            # Per-layer specs can have different RoPE widths.
+                            # Allocate only this layer, not all descriptor
+                            # layers with the current layer's byte geometry.
+                            kv_cache_raw_tensors[layer_name] = self._allocate_packed_c8_offload_layer(
+                                layer_name, current_kv_cache_spec, kv_cache_config.num_blocks,
+                            )
+                            continue
                         assert v_tensor_size is not None
                         for layer_name_inner in allocation_layers:
                             if "attn" in layer_name_inner and "linear_attn" not in layer_name_inner:
@@ -5688,9 +5785,14 @@ class NPUModelRunner(GPUModelRunner):
                     current_packed_sfa_main_cache = kv_cache_spec_uses_packed_sfa_main_cache(current_kv_cache_spec)
                     if self.sparse_kv_offload_enabled:
                         assert self.use_sparse, "Sparse KV offload only support sparse attention."
-                        assert not current_packed_sfa_main_cache, (
-                            "Sparse KV offload do not support a packed SFA main cache."
-                        )
+                        if current_packed_sfa_main_cache:
+                            layer = self.compilation_config.static_forward_context[layer_name]
+                            kv_caches[layer_name] = reshape_packed_kv_cache_for_sparse_kv_offload(
+                                kv_cache_raw_tensors[layer_name], current_kv_cache_spec,
+                                layer.impl, attn_backend, kv_cache_config.num_blocks, self.tp_rank,
+                                self.vllm_config, self.sparse_kv_offload_config,
+                            )
+                            continue
                         reshaped_tensors = reshape_kv_cache_tensors_for_sparse_kv_offload(
                             kv_cache_raw_tensors[layer_name],
                             current_kv_cache_spec,
@@ -6376,8 +6478,8 @@ class NPUModelRunner(GPUModelRunner):
                         dtype = torch.int8
                     elif cache_sparse_sfa_c8:
                         head_size = get_sfa_qsfa_packed_head_dim(
-                            self.model_config.hf_text_config.kv_lora_rank,
-                            self.model_config.hf_text_config.qk_rope_head_dim,
+                            impl.kv_lora_rank,
+                            impl.qk_rope_head_dim,
                         )
                         dtype = self.c8_cache_dtype
                     else:

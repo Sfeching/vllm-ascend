@@ -23,12 +23,16 @@ from typing import TYPE_CHECKING, Any
 import regex as re
 import torch
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group, get_tensor_model_parallel_rank, get_tp_group
+from vllm.distributed import get_dcp_group, get_pp_group, get_tensor_model_parallel_rank, get_tp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.logger import logger
 from vllm.utils.network_utils import get_ip
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.cache_mode import (
+    resolve_producer_kv_cache_mode,
+    validate_resident_kv_regions,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
     DSparkContextReceiver,
@@ -51,6 +55,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.read_thread import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.send_thread import (
     MembPullSendingThread,
     ProducerSendState,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.packed_c8 import (
+    PACKED_C8_TAIL_BLOCKS,
+    SFA_C8_CACHE_BLOCK_SIZE,
+    PackedC8Layout,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     get_sparse_kv_offload_manager,
@@ -81,6 +90,26 @@ CONNECTOR_THREAD_STARTUP_TIMEOUT_SECONDS = 10.0
 PD_READ_WAIT_LOG_INTERVAL_SECONDS = 10.0
 MIN_TCP_PORT = 1
 MAX_TCP_PORT = 65535
+
+
+def _main_cache_format(cache_or_caches: Any, attention_layer: Any) -> tuple[str, tuple[int, ...]]:
+    """Classify the actual main backing, using the layer's packed byte ABI."""
+    caches = cache_or_caches if isinstance(cache_or_caches, (list, tuple)) else (cache_or_caches,)
+    if len(caches) == 2:
+        if any(cache.dtype not in (torch.bfloat16, torch.float16) for cache in caches):
+            raise ValueError("SFAPD paired main cache requires floating K/V tensors")
+        return "bf16_pair", ()
+    if len(caches) != 1 or caches[0].dtype != torch.int8:
+        raise ValueError("SFAPD main cache must be a floating K/V pair or one packed C8 tensor")
+    impl = getattr(attention_layer, "impl", None)
+    layout = getattr(impl, "sfa_c8_cache_layout", None)
+    if not isinstance(layout, PackedC8Layout):
+        raise ValueError("SFAPD packed main cache requires the actual layer's C8 layout")
+    cache = caches[0]
+    layout.rows(cache)
+    if cache.ndim != 4 or tuple(cache.shape[1:]) != (SFA_C8_CACHE_BLOCK_SIZE, 1, layout.row_bytes):
+        raise ValueError("SFAPD packed main cache page geometry disagrees with the layer's C8 layout")
+    return "sfa_c8_v1", (layout.latent_dim, layout.rope_dim, layout.tile_size)
 
 
 def _layer_idx(layer_name: str) -> int:
@@ -157,6 +186,10 @@ class SFAPDRD2HConsumerWorker:
         self._copy_sfa_tail_by_req: dict[str, CopySfaTailDest] = {}
         self._topk_k_bases: list[int] = []
         self._topk_v_bases: list[int] = []
+        self._topk_main_bases: list[tuple[int, ...]] = []
+        self._topk_num_rows = 0
+        self._main_cache_format = "bf16_pair"
+        self._main_cache_dims_by_layer: dict[str, tuple[int, ...]] = {}
         self._topk_row_tokens = 0
         self._topk_hot_tokens = 0
         self._copy_sfa_block_size = 128
@@ -167,6 +200,7 @@ class SFAPDRD2HConsumerWorker:
         # rank has finished the same request. This is scheduler readiness state,
         # not a per-layer barrier.
         self._terminal_ext_ids: set[str] = set()
+        self._target_pending_recv: set[str] = set()
         self._dspark_context_receiver: DSparkContextReceiver | None = None
         self._dspark_pending_recv: set[str] = set()
         self._deferred_finished_req_ids: set[str] = set()
@@ -244,6 +278,7 @@ class SFAPDRD2HConsumerWorker:
                 main_ids = list(getattr(req, "main_block_ids", []) or [])
                 indexer_ids = list(getattr(req, "indexer_block_ids", []) or [])
                 self._dest_blocks_by_req[ext_id] = (main_ids, indexer_ids)
+                self._target_pending_recv.add(req_id)
                 self._cpu_blocks_by_req[req_id] = len(main_ids)
                 descriptor = getattr(req, "dspark_context_descriptor", None)
                 if descriptor is not None:
@@ -306,6 +341,8 @@ class SFAPDRD2HConsumerWorker:
             getattr(self, "copy_sfa_slots_by_req", {}).pop(req_id, None)
             getattr(self, "_copy_sfa_tail_by_req", {}).pop(ext_id, None)
             self._pending_done.discard(ext_id)
+            self._target_pending_recv.discard(req_id)
+            self._deferred_finished_req_ids.discard(req_id)
             self._terminal_ext_ids.discard(ext_id)
         # Drop any partial contributor-completion state so a dead contributor or a
         # retried external id cannot complete a later request on stale arrivals.
@@ -404,16 +441,17 @@ class SFAPDRD2HConsumerWorker:
         # request_map[ext_id] and discard _pending_done[ext_id] before the
         # resolution loop above, leaking any finished req whose DONE arrives in
         # the same step (unmappable -> stuck in _pending_done forever).
+        self._target_pending_recv.difference_update(done_recving)
+        self._deferred_finished_req_ids.update(finished_req_ids or ())
         if receiver is not None:
             self._dspark_pending_recv.difference_update(done_recving)
-            self._deferred_finished_req_ids.update(finished_req_ids or ())
-            # Cancellation does not abort the remote reads. Keep their lookup
-            # tables until the original target+draft join completes on every TP.
-            ready_to_cleanup = self._deferred_finished_req_ids - self._dspark_pending_recv
-            if ready_to_cleanup:
-                self._cleanup_request_state(ready_to_cleanup)
-        elif finished_req_ids:
-            self._cleanup_request_state(finished_req_ids)
+        # Cancellation does not abort native reads. Preserve target mappings
+        # and hot slots until the terminal join completes on every TP, also
+        # for GLM MTP configurations without a DSpark context receiver.
+        pending = self._target_pending_recv | self._dspark_pending_recv
+        ready_to_cleanup = self._deferred_finished_req_ids - pending
+        if ready_to_cleanup:
+            self._cleanup_request_state(ready_to_cleanup)
 
         return set(), done_recving
 
@@ -439,6 +477,8 @@ class SFAPDRD2HConsumerWorker:
             cpu_pools=self._cpu_pools,
             main_gva_bases=self._main_gva_bases,
             main_block_lens=self._main_block_lens,
+            main_cache_format=self._main_cache_format,
+            main_cache_dims_by_layer=self._main_cache_dims_by_layer,
             indexer_tensors=self._indexer_tensors,
             indexer_scale_tensors=self._indexer_scale_tensors,
             dest_blocks_by_req=self._dest_blocks_by_req,
@@ -446,6 +486,8 @@ class SFAPDRD2HConsumerWorker:
             copy_sfa_tail_by_req=self._copy_sfa_tail_by_req,
             topk_k_bases=self._topk_k_bases,
             topk_v_bases=self._topk_v_bases,
+            topk_main_bases=self._topk_main_bases,
+            topk_num_rows=self._topk_num_rows,
             topk_row_tokens=self._topk_row_tokens,
             topk_hot_tokens=self._topk_hot_tokens,
             block_size=self._copy_sfa_block_size,
@@ -472,22 +514,20 @@ class SFAPDRD2HConsumerWorker:
         # Store layer info for MembPullReadThread
         self._main_names = main_names
         self._main_name_to_idx = {n: i for i, n in enumerate(main_names)}
-        k_caches_cpu = self.offload_manager.k_caches_cpu
-        v_caches_cpu = self.offload_manager.v_caches_cpu
-        gvas_k = self.offload_manager.gvas_k_bases
-        gvas_v = self.offload_manager.gvas_v_bases
-        if len(gvas_k) != len(main_names) or len(gvas_v) != len(main_names):
-            raise RuntimeError("SparseKVOffloadManager shared CPU GVA/layer count mismatch")
-        self._main_gva_bases = list(zip(gvas_k, gvas_v))
-        self._main_block_lens = self.offload_manager.cpu_block_lens
-        if len(self._main_block_lens) != len(main_names):
-            raise RuntimeError("SparseKVOffloadManager shared CPU block-size/layer count mismatch")
-        if self.tp_rank == 0:
-            if len(k_caches_cpu) != len(main_names) or len(v_caches_cpu) != len(main_names):
-                raise RuntimeError("SparseKVOffloadManager CPU pool/layer count mismatch")
-            self._cpu_pools = list(zip(k_caches_cpu, v_caches_cpu))
-        else:
-            self._cpu_pools = [None] * len(main_names)
+        pools = self.offload_manager.get_pd_main_cache_components()
+        if len(pools) != len(main_names):
+            raise RuntimeError("SparseKVOffloadManager CPU pool/layer count mismatch")
+        self._cpu_pools = pools
+        self._main_gva_bases = [tuple(cache.data_ptr() for cache in pool) for pool in pools]
+        self._main_block_lens = [
+            tuple(cache.numel() * cache.element_size() // num_blocks for cache in pool) for pool in pools
+        ]
+        formats = {name: self.offload_manager.get_pd_main_cache_format(name) for name in main_names}
+        cache_formats = {value[0] for value in formats.values()}
+        if len(cache_formats) != 1:
+            raise RuntimeError("SFAPD consumer cannot mix packed and paired main caches")
+        self._main_cache_format = cache_formats.pop()
+        self._main_cache_dims_by_layer = {name: value[1] for name, value in formats.items()}
         self._indexer_tensors = []
         self._indexer_scale_tensors: list[torch.Tensor | None] = []
         for main_name in main_names:
@@ -508,33 +548,35 @@ class SFAPDRD2HConsumerWorker:
             indexer_scale_t = self._indexer_scale_tensors[pool_idx]
             cpu_pool = self._cpu_pools[pool_idx]
             if cpu_pool is not None:
-                k_cpu, v_cpu = cpu_pool
-                addrs = [k_cpu.data_ptr(), v_cpu.data_ptr()]
-                block_lens = [
-                    k_cpu.element_size() * math.prod(k_cpu.shape[1:]),
-                    v_cpu.element_size() * math.prod(v_cpu.shape[1:]),
-                ]
-                scales = [k_cpu.shape[0] // num_blocks, v_cpu.shape[0] // num_blocks]
+                addrs = [cache.data_ptr() for cache in cpu_pool]
+                block_lens = [cache.element_size() * math.prod(cache.shape[1:]) for cache in cpu_pool]
+                scales = [cache.shape[0] // num_blocks for cache in cpu_pool]
+                capacities = [cache.numel() * cache.element_size() for cache in cpu_pool]
             else:
-                addrs, block_lens, scales = [], [], []
+                addrs, block_lens, scales, capacities = [], [], [], []
             groups = [main_group_idx] * len(addrs)
             if indexer_t is not None:
                 addrs.append(indexer_t.data_ptr())
                 block_lens.append(indexer_t.element_size() * math.prod(indexer_t.shape[1:]))
                 scales.append(indexer_t.shape[0] // num_blocks)
+                capacities.append(indexer_t.numel() * indexer_t.element_size())
                 groups.append(indexer_group_idx)
             if indexer_scale_t is not None:
                 addrs.append(indexer_scale_t.data_ptr())
                 block_lens.append(indexer_scale_t.element_size() * math.prod(indexer_scale_t.shape[1:]))
                 scales.append(indexer_scale_t.shape[0] // num_blocks)
+                capacities.append(indexer_scale_t.numel() * indexer_scale_t.element_size())
                 groups.append(indexer_group_idx)
             self.layer_metadata[mname] = LayerMetadata(
                 tensor_group_idx=groups,
                 kv_caches_base_addr=addrs,
                 block_len=block_lens,
                 block_size_scale=scales,
-                main_tensor_count=2 if cpu_pool is not None else 0,
+                main_tensor_count=len(cpu_pool) if cpu_pool is not None else 0,
                 has_indexer=indexer_t is not None,
+                main_cache_format=self._main_cache_format,
+                main_cache_dims=self._main_cache_dims_by_layer[mname],
+                component_capacity_bytes=capacities,
             )
 
         # Create memfabric engine (no registration)
@@ -565,6 +607,19 @@ class SFAPDRD2HConsumerWorker:
     def _bind_copy_sfa_tail_destinations(self) -> None:
         """Publish rank-local topk buffer bases for circular-tail D2D."""
         manager = self.offload_manager
+        if manager is not None and hasattr(manager, "packed_hot_caches"):
+            hot = manager.packed_hot_caches
+            if not hot:
+                raise RuntimeError("Packed C8 PD tail requires registered hot buffers")
+            self._topk_main_bases = [(cache.data_ptr(),) for cache in hot]
+            self._topk_k_bases, self._topk_v_bases = [], []
+            self._topk_num_rows = hot[0].shape[0]
+            self._copy_sfa_block_size = manager.block_size
+            self._topk_row_tokens = hot[0].shape[1]
+            self._topk_hot_tokens = self._topk_row_tokens - PACKED_C8_TAIL_BLOCKS * manager.block_size
+            return
+        self._topk_main_bases = []
+        self._topk_num_rows = 0
         if manager is None or not getattr(manager, "use_fused_copy_sfa", False):
             self._topk_k_bases = []
             self._topk_v_bases = []
@@ -580,6 +635,8 @@ class SFAPDRD2HConsumerWorker:
             raise RuntimeError("fused_copy_sfa PD tail D2D requires registered topk buffers")
         self._topk_k_bases = [int(tensor.data_ptr()) for tensor in topk_k]
         self._topk_v_bases = [int(tensor.data_ptr()) for tensor in topk_v]
+        self._topk_main_bases = list(zip(self._topk_k_bases, self._topk_v_bases))
+        self._topk_num_rows = topk_k[0].shape[0]
         self._copy_sfa_block_size = int(manager.block_size)
         self._topk_row_tokens = int(topk_k[0].shape[1])
         self._topk_hot_tokens = self._topk_row_tokens - COPY_SFA_TAIL_BLOCKS * self._copy_sfa_block_size
@@ -603,7 +660,13 @@ class SFAPDRD2HProducerWorker:
     can read P's source blocks and reply with READ_DONE / READ_FAILED.
     """
 
+    producer_kv_cache_mode = "auto"
+
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, engine_id: str):
+        self.producer_kv_cache_mode = resolve_producer_kv_cache_mode(
+            vllm_config.kv_transfer_config.kv_role,
+            vllm_config.kv_transfer_config.kv_connector_extra_config,
+        )
         # Preserve the Mooncake worker's transfer-engine timeout setup. The
         # memfabric engine reads this during construction.
         os.environ["ASCEND_TRANSFER_TIMEOUT"] = str(get_transfer_timeout_value())
@@ -625,6 +688,12 @@ class SFAPDRD2HProducerWorker:
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.pp_rank = get_pp_group().rank_in_group
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
+        self.cp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.cp_rank = get_dcp_group().rank_in_group if self.cp_size > 1 else 0
+        if self.cp_size > 1:
+            if (vllm_config.parallel_config.prefill_context_parallel_size != 1
+                    or self.cp_size != self.tp_size or self.cp_rank != self.tp_rank):
+                raise ValueError("RD2H CP requires PCP1 and DCP equal to TP in logical TP order")
         self.side_channel_host = get_ip()
         self.side_channel_port = vllm_config.kv_transfer_config.kv_port + self.dp_rank * self.tp_size
         self.total_layers = vllm_config.model_config.get_num_layers(vllm_config.parallel_config)
@@ -766,6 +835,9 @@ class SFAPDRD2HProducerWorker:
             layer_storage_slots=self.layer_storage_slots,
             producer_pp_rank=self.pp_rank,
             producer_pp_size=self.pp_size,
+            producer_cp_size=self.cp_size,
+            producer_cp_rank=self.cp_rank,
+            cp_interleave_tokens=self.vllm_config.parallel_config.cp_kv_cache_interleave_size,
         )
 
     @staticmethod
@@ -790,6 +862,12 @@ class SFAPDRD2HProducerWorker:
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         # memfabric pull mode only.
         assert self._backend == BACKEND_MEMFABRIC, "SfaRemoteD2HConnector P side supports memfabric pull only."
+        if self.producer_kv_cache_mode == "resident":
+            validate_resident_kv_regions(
+                (f"{name}[{index}]", component.data_ptr(), component.numel() * component.element_size())
+                for name, cache in kv_caches.items()
+                for index, component in enumerate(cache if isinstance(cache, (list, tuple)) else (cache,))
+            )
         layer2group_ids: dict[str, int] = {}
         for group_idx, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups):
             for layer_name in kv_cache_group.layer_names:
@@ -811,6 +889,8 @@ class SFAPDRD2HProducerWorker:
             if not isinstance(cache_or_caches, (list, tuple)):
                 cache_or_caches = (cache_or_caches,)
             for single_kv_cache in cache_or_caches:
+                if not single_kv_cache.is_contiguous():
+                    raise ValueError("SFAPD source components must be contiguous registered views.")
                 tensor_num_blocks = single_kv_cache.shape[0]
                 if tensor_num_blocks % num_blocks != 0:
                     raise ValueError("The external block size must be an integer multiple of the kernel block size.")
@@ -818,16 +898,16 @@ class SFAPDRD2HProducerWorker:
                 layer_meta.kv_caches_base_addr.append(single_kv_cache.data_ptr())
                 layer_meta.block_len.append(single_kv_cache.element_size() * math.prod(single_kv_cache.shape[1:]))
                 layer_meta.block_size_scale.append(tensor_num_blocks // num_blocks)
+                layer_meta.component_capacity_bytes.append(single_kv_cache.numel() * single_kv_cache.element_size())
 
         for physical_idx, main_name in sorted(main_by_layer.items()):
             layer_meta = LayerMetadata([], [], [], [])
+            layer_meta.main_cache_format, layer_meta.main_cache_dims = _main_cache_format(
+                target_caches[main_name],
+                self.vllm_config.compilation_config.static_forward_context.get(main_name),
+            )
             _append_cache_tensors(layer_meta, target_caches[main_name], layer2group_ids[main_name])
             layer_meta.main_tensor_count = len(layer_meta.kv_caches_base_addr)
-            if layer_meta.main_tensor_count != 2:
-                raise RuntimeError(
-                    f"SFAPD producer layer {main_name} must expose main K/V tensors, "
-                    f"got {layer_meta.main_tensor_count} tensor(s)"
-                )
             indexer_name = indexer_by_layer.get(physical_idx)
             if indexer_name is not None:
                 _append_cache_tensors(
@@ -1142,6 +1222,21 @@ class SFAPDRD2HProducerWorker:
                     lambda slot_id=slot_id: self.kv_send_layer_thread.get_storage_error(slot_id),
                     f"physical KV storage slot {slot_id} for layer {layer_idx}",
                 )
+
+    def wait_for_save(self) -> None:
+        """Keep resident source pages alive until every stage-local PD read ends.
+
+        Producer get_finished() does not report asynchronous completions to the
+        scheduler. This step-end barrier must therefore run before returning
+        model output. Layer-entry barriers remain necessary for tail rewrites.
+        Legacy AscendStore ownership retains its existing completion path.
+        """
+        if self.producer_kv_cache_mode != "resident" or not self.layer_storage_slots:
+            return
+        if self.kv_send_layer_thread is None:
+            raise RuntimeError("Resident Prefill KV is registered without a PD send thread")
+        for layer_idx in self.layer_storage_slots:
+            self.wait_for_layer_send(layer_idx)
 
     def wait_for_layer_reuse(self, stage_local_layer_idx: int) -> None:
         """Translate AscendStore's stage-local ordinal to a global layer."""

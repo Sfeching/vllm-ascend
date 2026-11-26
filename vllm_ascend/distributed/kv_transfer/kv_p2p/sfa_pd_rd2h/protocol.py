@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -25,7 +25,7 @@ DSPARK_DRAFT_KV_ACK = b"dspark_draft_kv_ack"
 
 # PP-aware MF_META handshake.  A bare ACK is the legacy PP=1 response;
 # producers with PP>1 require the structured acknowledgement below.
-SFAPD_PROTOCOL_VERSION = 1
+SFAPD_PROTOCOL_VERSION = 2
 MF_META_ACK = b"mf_meta_ack"
 
 
@@ -79,6 +79,13 @@ class LayerMetadata:
     # indices and therefore do not own an indexer cache at all.
     main_tensor_count: int = 2
     has_indexer: bool = False
+    # Additive MF_META fields. Legacy peers default to the BF16 pair; packed
+    # C8 requires an explicit format and matching dimensions at both ends.
+    main_cache_format: str = "bf16_pair"
+    main_cache_dims: tuple[int, ...] = ()
+    # Exact logical byte spans of the registered component views, in the same
+    # order as their addresses. Packed C8 peers must publish these bounds.
+    component_capacity_bytes: list[int] = field(default_factory=list)
 
 
 @dataclass

@@ -23,6 +23,9 @@ model families:
 
 Other sparse-attention models have not been validated.
 
+For the optional fused-overlap framework controls and their validation scope,
+see [FSA framework optimizations](../../developer_guide/fsa_framework_optimizations.md).
+
 ## 1. Preparation
 
 ### Prefill Nodes
@@ -126,9 +129,13 @@ Requirements and limitations:
 
 - Sparse Decode Offload is currently not supported on 950PR&950DT Products. We are actively working on it to support it in the near future.
 - Use disaggregated Prefill/Decode deployment and enable sparse offload only on Decode.
-- The main SFA KV cache must use BF16. Packed main KV caches (C8 or TQ4) are
-  not supported. INT8 indexer KV is supported separately through
-  `--attention_config.indexer_kv_dtype int8`; it does not enable main-cache C8.
+- The main SFA KV cache can use BF16 or the experimental packed C8 path.
+  C8 uses LIM residency, byte-preserving host transfers and native quantized
+  attention with `use_fused_overlap: false`. TQ4 and the BF16 fused-overlap
+  operator remain unsupported for packed caches. INT8 indexer KV is configured
+  separately through `--attention_config.indexer_kv_dtype int8` and remains
+  device-resident. GLM-5.3 C8 component tests have passed; full service,
+  performance and GPQA validation are still pending.
 - Sparse Decode Offload supports DP and TP on Decode; CP are not supported.
 - Sparse Decode Offload and `PreemptOffloadConnector` are mutually exclusive,
   including when the connector is configured inside `MultiConnector`. Use only
@@ -159,6 +166,7 @@ starting from `kv_port`.
 | `topk_buffer_size` | Device hot-buffer size. Defaults to `-1`, which resolves to `(1 + num_speculative_tokens) * 2048` (2048 without speculation). Explicit values are unchanged. For the default Copy-SFA path, use a multiple of 256, at least `(1 + num_speculative_tokens) * 2048` and at most 32512. |
 | `dram_size_per_dp_GB` | Defaults to `110` GiB of host memory per DP rank. It must hold the full KV cache. TP ranks share this pool while different DP ranks use different pool. The whole required host memory is around `dram_size_per_dp_GB * data_parallel_size`. |
 | `keep_device_kv_cache` | Defaults to `false`. Debug-only option that retains the full device KV cache when enabled. |
+| `lru_max_threads` | Positive integer, default `8`. Caps the per-worker CPU LRU planner workspace when `use_fused_overlap=true`; the effective budget is also limited by process CPU affinity. It is not capped by request count because MTP can produce multiple token rows per request. Has no effect on the default Copy-SFA path. |
 
 Note that users might encounter an error like "Sparse KV offload offload.initialize failed.". This is mainly because the contiguous host memory required by memfabric is not enough to allocate. Please refer to [memfabric-prerequisite-checks](https://docs.vllm.ai/projects/ascend/en/latest/user_guide/feature_guide/kv_cache_pool_ascend_store.html#step-1-prerequisite-checks) for preparing the host memory. Or you can consider to use lower DP size to reduce the required host memory.
 

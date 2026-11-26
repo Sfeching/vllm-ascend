@@ -1448,6 +1448,9 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             logits = self.model.compute_logits(hidden_states)
             return self._sample_draft_from_logits(logits, sampling_metadata)
 
+    def _is_prefill_only_mtp(self) -> bool:
+        return self.method == "mtp" and self.num_speculative_tokens == 1 and self.runner._is_pd_prefill_worker() is True
+
     def _run_merged_draft(
         self,
         num_input_tokens,
@@ -1495,14 +1498,25 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         draft_model = getattr(self.model, "model", None)
         if self._share_mtp_indices and draft_model is not None and hasattr(draft_model, "set_skip_topk"):
             draft_model.set_skip_topk(True)
-            if hasattr(draft_model, "compact_topk_indices"):
-                compact_mtp_topk_indices(
-                    draft_model,
-                    token_indices_to_sample,
-                    num_input_tokens,
-                    tp_group=get_tp_group() if ascend_utils.enable_dsa_cp() else None,
-                    lim_topk_compactors=self._lim_topk_compactors,
-                )
+
+        # Pure PD prefill needs the forward above to populate draft KV, but
+        # does not consume draft tokens or a compacted next-step selection.
+        if self._is_prefill_only_mtp():
+            return torch.empty((batch_size, 0), dtype=torch.int64, device=last_hidden_states.device)
+
+        if (
+            self._share_mtp_indices
+            and draft_model is not None
+            and hasattr(draft_model, "set_skip_topk")
+            and hasattr(draft_model, "compact_topk_indices")
+        ):
+            compact_mtp_topk_indices(
+                draft_model,
+                token_indices_to_sample,
+                num_input_tokens,
+                tp_group=get_tp_group() if ascend_utils.enable_dsa_cp() else None,
+                lim_topk_compactors=self._lim_topk_compactors,
+            )
 
         num_indices = token_indices_to_sample.shape[0]
         if lmhead_tp_enable():

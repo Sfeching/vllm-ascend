@@ -1,4 +1,5 @@
 import contextlib
+import os
 import typing
 from dataclasses import dataclass
 from zlib import adler32
@@ -19,6 +20,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import AttentionBackend
@@ -30,9 +32,32 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.utils import CpuGpuBuffer
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import SparseKVOffloadConfig, get_ascend_config
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import copy_sfa_pool_capacity
-from vllm_ascend.utils import AscendDeviceType, enable_custom_op, get_ascend_device_type
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.packed_c8 import (
+    PACKED_C8_HOST_ALIGNMENT,
+    PACKED_C8_TAIL_BLOCKS,
+    SFA_C8_CACHE_BLOCK_SIZE,
+    PackedC8CacheBuffers,
+    PackedC8CopyWorkspace,
+    allocate_packed_c8_buffers,
+    get_packed_c8_offload_layout,
+    packed_c8_hot_shape,
+    restore_packed_c8_pages,
+    translate_paged_rows,
+)
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.packed_c8_faults import PackedC8FaultState
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.packed_c8_selection import (
+    build_packed_c8_miss_rows,
+    require_packed_c8_valid_mapping,
+)
+from vllm_ascend.utils import (
+    AscendDeviceType,
+    enable_custom_op,
+    get_ascend_device_type,
+    kv_cache_spec_uses_packed_sfa_main_cache,
+)
 
 # Main BF16 cache:
 # [k_cache, v_cache, k_cache_cpu, v_cache_cpu, topk_buffer_k, topk_buffer_v].
@@ -49,6 +74,7 @@ OFFLOAD_STORE_PORT_BASE = 8500
 
 FSA_EXTERNAL_PLAN_READY_MARKER = 0x5A45
 FSA_PAIRED_SELECTION_COPY_MARKER = 0x5A56
+FSA_WRITEBACK_MAX_TOKEN_CAPACITY = 1 << 31
 FSA_SELECTION_MEMBERSHIP_MAP_INT16_COUNT = 16376
 FSA_SELECTION_MEMBERSHIP_ALIGNMENT_INT16_COUNT = 16
 FSA_SELECTION_MEMBERSHIP_CONTROL_INT16_COUNT = 8
@@ -151,19 +177,29 @@ def allocate_kv_offload_topk_profile_buffers(
     kv_cache_spec: dict[str, KVCacheSpec],
     vllm_config: VllmConfig,
     sparse_kv_offload_config: SparseKVOffloadConfig,
-) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    num_offload_layers = sum(bool(getattr(spec, "store_on_host", False)) for spec in kv_cache_spec.values())
-    if num_offload_layers == 0:
+) -> list[tuple[torch.Tensor, ...]]:
+    host_specs = {
+        name: spec for name, spec in kv_cache_spec.items() if getattr(spec, "store_on_host", False)
+    }
+    if not host_specs:
         raise RuntimeError("Sparse KV offload profile did not find any host-resident SFA KV cache layers.")
 
-    buffers = [
-        allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config) for _ in range(num_offload_layers)
-    ]
+    buffers = []
+    for layer_name, spec in host_specs.items():
+        if kv_cache_spec_uses_packed_sfa_main_cache(spec):
+            layer = vllm_config.compilation_config.static_forward_context[layer_name]
+            layout = get_packed_c8_offload_layout(spec, layer.impl)
+            shape = packed_c8_hot_shape(
+                layout, vllm_config.scheduler_config.max_num_seqs, sparse_kv_offload_config.topk_buffer_size,
+            )
+            buffers.append((torch.empty(shape, dtype=torch.int8, device="npu"),))
+        else:
+            buffers.append(allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config))
     buffer_bytes = sum(tensor.numel() * tensor.element_size() for buffer_pair in buffers for tensor in buffer_pair)
     logger.info_once(
         "Sparse KV offload reserved %.2f GiB of KV offload topk buffers across %d layers for profile run.",
         buffer_bytes / (1 << 30),
-        num_offload_layers,
+        len(host_specs),
     )
     return buffers
 
@@ -348,6 +384,82 @@ def allocate_kv_cache_tensors_for_sparse_kv_offload(
         v_tensor = None
 
     return (k_tensor, v_tensor, k_tensor_cpu, v_tensor_cpu, k_tensor_size + v_tensor_size)
+
+
+def allocate_packed_kv_cache_for_sparse_kv_offload(
+    spec: AttentionSpec,
+    attention_impl,
+    num_blocks: int,
+    tp_rank: int,
+    vllm_config: VllmConfig,
+    cfg: SparseKVOffloadConfig,
+    npu_allocate: typing.Callable,
+) -> PackedC8CacheBuffers:
+    """Allocate a packed layer without calling either BF16 fused kernel.
+
+    Config/backend serving guards remain until the C8 decode path is complete.
+    This factory wires the runner storage path and enforces its own geometry.
+    """
+    layout = get_packed_c8_offload_layout(spec, attention_impl)
+    parallel = vllm_config.parallel_config
+    if (
+        not cfg.enabled or not cfg.use_fused_copy_sfa or cfg.use_fused_overlap
+        or parallel.decode_context_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or vllm_config.cache_config.block_size != SFA_C8_CACHE_BLOCK_SIZE
+    ):
+        raise ValueError("Packed C8 offload allocation requires the request hot arena without CP/PP or BF16 overlap")
+    return allocate_packed_c8_buffers(
+        layout, num_blocks, SFA_C8_CACHE_BLOCK_SIZE,
+        vllm_config.scheduler_config.max_num_seqs, cfg.topk_buffer_size, tp_rank,
+        lambda size: empty_aligned_int8_cpu_tensors([size], PACKED_C8_HOST_ALIGNMENT)[0],
+        lambda size: npu_allocate(size, PACKED_C8_HOST_ALIGNMENT),
+        cfg.keep_device_kv_cache,
+    )
+
+
+def reshape_packed_kv_cache_for_sparse_kv_offload(
+    handle: PackedC8CacheBuffers,
+    spec: AttentionSpec,
+    attention_impl,
+    attn_backend: type[AttentionBackend],
+    num_blocks: int,
+    tp_rank: int,
+    vllm_config: VllmConfig,
+    cfg: SparseKVOffloadConfig,
+) -> PackedC8CacheBuffers:
+    """Validate an already paged handle; do not allocate or convert its bytes."""
+    layout = get_packed_c8_offload_layout(spec, attention_impl)
+    if not isinstance(handle, PackedC8CacheBuffers) or handle.layout != layout:
+        raise ValueError("Packed C8 offload handle layout disagrees with the attention layer")
+    page_shape = (num_blocks, SFA_C8_CACHE_BLOCK_SIZE, 1, layout.row_bytes)
+    actual_shape = attn_backend.get_kv_cache_shape(num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
+    if tuple(actual_shape) != page_shape:
+        raise ValueError("Packed C8 offload backend reshaping would change the byte page geometry")
+    if tuple(handle.hot.shape) != packed_c8_hot_shape(
+        layout, vllm_config.scheduler_config.max_num_seqs, cfg.topk_buffer_size,
+    ):
+        raise ValueError("Packed C8 offload hot arena disagrees with its request capacity")
+    layout.rows(handle.hot)
+    host = handle.host_pages
+    if tp_rank == 0:
+        if (
+            host is None or host.device.type != "cpu" or tuple(host.shape) != page_shape
+            or host.data_ptr() % PACKED_C8_HOST_ALIGNMENT
+        ):
+            raise ValueError("Packed C8 offload TP0 must own the aligned host page allocation")
+        layout.rows(host)
+    elif host is not None:
+        raise ValueError("Packed C8 offload host ownership belongs to TP0")
+    debug = handle.device_pages
+    if (debug is not None) != cfg.keep_device_kv_cache:
+        raise ValueError("Packed C8 offload debug pages disagree with keep_device_kv_cache")
+    if debug is not None:
+        if tuple(debug.shape) != page_shape or debug.device != handle.hot.device:
+            raise ValueError("Packed C8 offload debug pages disagree with the main page geometry or device")
+        layout.rows(debug)
+    return handle
 
 
 def reshape_kv_cache_tensors_for_sparse_kv_offload(
@@ -732,9 +844,14 @@ class SparseKVOffloadManager:
 
     def register_kv_caches(
         self,
-        kv_caches: dict[str, torch.Tensor],
+        kv_caches: dict[str, torch.Tensor | PackedC8CacheBuffers],
     ):
         self._register_offload_layers(kv_caches)
+        if any(isinstance(kv_caches[name], PackedC8CacheBuffers) for name in self.offload_layer_names):
+            if not all(isinstance(kv_caches[name], PackedC8CacheBuffers) for name in self.offload_layer_names):
+                raise ValueError("Sparse KV offload cannot mix packed C8 handles and BF16 K/V tuples")
+            self._register_packed_c8_caches(kv_caches)
+            return
 
         # register topk_buffer and cpu kv_cache
         self.topk_buffers_k: list[torch.Tensor] = []
@@ -784,6 +901,10 @@ class SparseKVOffloadManager:
         if self.use_fused_overlap:
             self.current_kv_save_stream = torch_npu.npu.Stream()
             self.fused_plan_stream = torch_npu.npu.Stream()
+            self.fused_async_plan = envs.VLLM_ASCEND_FSA_ASYNC_PLAN
+            self.fused_reuse_writeback_layout = envs.VLLM_ASCEND_FSA_REUSE_WRITEBACK_LAYOUT
+            self.fused_writeback_capture_token = None
+            self.fused_writeback_layouts = {}
             self.fused_plan_metadata_npu = torch.zeros(
                 1 + self.max_num_topk_rows,
                 dtype=torch.int32,
@@ -794,6 +915,8 @@ class SparseKVOffloadManager:
             self.current_kv_by_layer: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.d2h_size_npu = torch.empty(1, dtype=torch.int32, device=device)
         self.d2h_token_indices_npu = torch.arange(self.max_num_tokens, dtype=torch.int64, device=device)
+        self._initialize_fused_writeback_descriptors()
+        self._initialize_paired_current_scatter()
 
         # Broadcast the shared host KV pool bases and shapes.
         self.gvas_k_bases: list[int] = []
@@ -854,9 +977,171 @@ class SparseKVOffloadManager:
         if self.use_fused_overlap:
             self._init_fused_overlap_planner()
 
+    def _register_packed_c8_caches(self, kv_caches: dict[str, PackedC8CacheBuffers]) -> None:
+        """Register one byte component per layer, independently of BF16 ops.
+
+        This establishes storage/GVA ownership and separate copy workspaces.
+        It does not enable either BF16 fused attention operator for C8.
+        """
+        if self.block_size != SFA_C8_CACHE_BLOCK_SIZE:
+            raise ValueError("Packed C8 offload requires a 128-token cache block")
+        handles = [kv_caches[name] for name in self.offload_layer_names]
+        num_blocks = self.kv_cache_config.num_blocks
+        hot_rows = 2 * copy_sfa_pool_capacity(self.max_num_reqs)
+        hot_tokens = self.topk_buffer_size + PACKED_C8_TAIL_BLOCKS * self.block_size
+        device = handles[0].hot.device
+        for handle in handles:
+            layout = handle.layout
+            hot_shape = (hot_rows, hot_tokens, 1, layout.row_bytes)
+            if tuple(handle.hot.shape) != hot_shape or handle.hot.device != device:
+                raise ValueError("Packed C8 hot cache geometry or device disagrees with its request arena")
+            layout.rows(handle.hot)
+            host_shape = (num_blocks, self.block_size, 1, layout.row_bytes)
+            if self.tp_rank == 0:
+                host = handle.host_pages
+                if (
+                    host is None or host.device.type != "cpu" or tuple(host.shape) != host_shape
+                    or host.data_ptr() % PACKED_C8_HOST_ALIGNMENT
+                ):
+                    raise ValueError("Packed C8 TP0 must own a correctly shaped, aligned shared host pool")
+                layout.rows(host)
+            elif handle.host_pages is not None:
+                raise ValueError("Packed C8 shared host allocation belongs to TP0 only")
+            debug = handle.device_pages
+            if (debug is not None) != self.sparse_kv_offload_config.keep_device_kv_cache:
+                raise ValueError("Packed C8 debug device pages disagree with keep_device_kv_cache")
+            if debug is not None:
+                if tuple(debug.shape) != host_shape or debug.device != device:
+                    raise ValueError("Packed C8 debug device pages have incompatible geometry or device")
+                layout.rows(debug)
+
+        # Initialization-only exchange; retain each layer's RoPE geometry.
+        # GLM NoPE layers have different row bytes from RoPE layers.
+        shared = handles[0].hot.new_zeros((self.num_layers, 8), dtype=torch.int64)
+        if self.tp_rank == 0:
+            for layer_id, handle in enumerate(handles):
+                host = handle.host_pages
+                shared[layer_id].copy_(shared.new_tensor([
+                    host.data_ptr(), *host.shape,
+                    handle.layout.latent_dim, handle.layout.rope_dim, handle.layout.tile_size,
+                ]))
+        self.tp_group.broadcast(shared, src=0)
+        cpu_views = []
+        for handle, metadata in zip(handles, shared.tolist()):
+            ptr, *fields = metadata
+            shape, dimensions = tuple(fields[:4]), tuple(fields[4:])
+            layout = handle.layout
+            if dimensions != (layout.latent_dim, layout.rope_dim, layout.tile_size):
+                raise ValueError("Packed C8 TP peers disagree on per-layer field dimensions")
+            if shape != (num_blocks, self.block_size, 1, layout.row_bytes):
+                raise ValueError("Packed C8 TP peers disagree on physical host page geometry")
+            if self.tp_rank == 0:
+                view = handle.host_pages
+            else:
+                view = restore_packed_c8_pages(ptr, shape, layout, self._restore_int16_tensor)
+            cpu_views.append(view)
+        self.tp_group.barrier()
+        self.packed_cache_handles = dict(zip(self.offload_layer_names, handles))
+        self.packed_caches_cpu = cpu_views
+        self.packed_hot_caches = [handle.hot for handle in handles]
+        self.packed_fault_state = PackedC8FaultState(device)
+        self.packed_writeback_workspaces = [PackedC8CopyWorkspace(self.max_num_tokens, device) for _ in handles]
+        self.packed_copy_workspaces = [
+            PackedC8CopyWorkspace(self.max_num_reqs * self.topk_buffer_size, device) for _ in handles
+        ]
+
+    def store_packed_c8_current(self, layer_name, current, host_slots, hot_slots, *, stream) -> None:
+        """Write private current-token bytes, then TP0's shared host cache.
+
+        Called on the compute stream before LIM and selection copies. The
+        manager retains all host views; device temporaries are recorded on
+        that stream by the workspace. Peer publication/replay still needs
+        actual NPU validation before the serving guards can be removed.
+        """
+        layer_id = self._get_offload_layer_id(layer_name)
+        layout = self.packed_cache_handles[layer_name].layout
+        rows = layout.rows(current)
+        host = self.packed_caches_cpu[layer_id]
+        hot = self.packed_hot_caches[layer_id]
+        count = rows.shape[0]
+        host_ids = host_slots.reshape(-1)[:count].to(device=current.device, dtype=torch.int64).contiguous()
+        hot_ids = hot_slots.reshape(-1)[:count].to(device=current.device, dtype=torch.int64).contiguous()
+        if host_ids.numel() != count or hot_ids.numel() != count:
+            raise ValueError("packed C8 current rows require matching host and hot slot counts")
+        host_capacity, hot_capacity = layout.rows(host).shape[0], layout.rows(hot).shape[0]
+        faults = (
+            ((host_ids >= 0) & ((host_ids < SFA_C8_CACHE_BLOCK_SIZE) | (host_ids >= host_capacity)))
+            | (host_ids < -1) | (hot_ids < 0) | (hot_ids >= hot_capacity)
+        )
+        require_packed_c8_valid_mapping(faults, self.packed_fault_state)
+        # Retirement is deferred under graph; suppress the bad row's writes
+        # now, including reserved block 0 which is inside the allocation.
+        host_ids = host_ids.masked_fill(faults, -1)
+        hot_ids = hot_ids.masked_fill(faults, -1)
+        workspace = self.packed_writeback_workspaces[layer_id]
+        current_ids = torch.arange(count, dtype=torch.int64, device=current.device)
+        workspace.prepare_rows(current, hot, current_ids, hot_ids, layout)
+        workspace.submit(offload.sparse_copy, stream=stream)
+        if self.tp_rank == 0:
+            workspace.prepare_writeback(current, host_ids, host, layout)
+            workspace.submit(offload.sparse_copy, stream=stream)
+
+    def copy_packed_c8_misses(self, layer_name, metadata, owner, cache_tokens, *, reuse, stream) -> None:
+        """Populate only this layer's LIM miss union, preserving packed bytes."""
+        if reuse:
+            # Step-0 copies are already resident; stale later-step miss
+            # buffers must neither be read nor submitted.
+            return
+        layer_id = self._get_offload_layer_id(layer_name)
+        layout = self.packed_cache_handles[layer_name].layout
+        host = self.packed_caches_cpu[layer_id]
+        hot = self.packed_hot_caches[layer_id]
+        count = metadata.copy_sfa_pool_entries.numel()
+        source, destination, faults = build_packed_c8_miss_rows(
+            miss_source_ids=owner.lim_miss_src[:count, :self.topk_buffer_size],
+            miss_hot_ids=owner.lim_miss_dst[:count, :self.topk_buffer_size],
+            miss_counts=owner.lim_misses[:count],
+            prefix_lens=metadata.copy_sfa_prefix_lens,
+            cache_tokens=cache_tokens,
+            source_block_table=metadata.copy_sfa_source_block_table,
+            hot_block_table=metadata.copy_sfa_hbm_block_table,
+            num_source_blocks=host.shape[0],
+            num_hot_blocks=layout.rows(hot).shape[0] // SFA_C8_CACHE_BLOCK_SIZE,
+        )
+        require_packed_c8_valid_mapping(faults, self.packed_fault_state)
+        workspace = self.packed_copy_workspaces[layer_id]
+        workspace.prepare_rows(host, hot, source, destination, layout)
+        workspace.submit(offload.sparse_copy, stream=stream)
+
+    def get_pd_main_cache_components(self) -> list[tuple[torch.Tensor, ...]]:
+        """Owned or restored CPU components; references keep the pool live."""
+        if hasattr(self, "packed_caches_cpu"):
+            return [(cache,) for cache in self.packed_caches_cpu]
+        return list(zip(self.k_caches_cpu, self.v_caches_cpu))
+
+    def get_pd_main_cache_format(self, layer_name: str) -> tuple[str, tuple[int, ...]]:
+        handles = getattr(self, "packed_cache_handles", None)
+        if handles is None:
+            return "bf16_pair", ()
+        layout = handles[layer_name].layout
+        return "sfa_c8_v1", (layout.latent_dim, layout.rope_dim, layout.tile_size)
+
     def _init_fused_overlap_planner(self) -> None:
         """Allocate the CPU LRU workspace used by the overlap operator."""
-        self.lru_workspace_threads = 8
+        # C++ limits active threads by token rows, which can exceed request
+        # rows under MTP. Do not cap the workspace by max_num_reqs.
+        try:
+            available_cpus = len(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            available_cpus = os.cpu_count() or 1
+        configured_threads = self.sparse_kv_offload_config.lru_max_threads
+        self.lru_workspace_threads = max(1, min(configured_threads, available_cpus))
+        logger.info(
+            "LRU thread budget: configured=%s, available_cpus=%s, workspace_threads=%s",
+            configured_threads,
+            available_cpus,
+            self.lru_workspace_threads,
+        )
         self._warmup_external_lru_planner_threads()
         self.lru_topk_indices_cpu = torch.empty(
             [self.max_num_topk_rows, self.topk],
@@ -1049,6 +1334,9 @@ class SparseKVOffloadManager:
         graph capture at metadata-build time. Host and device bases are bound
         during cache registration.
         """
+        if hasattr(self, "packed_caches_cpu"):
+            self._dense_fill_packed_c8_rows(dense_fills, block_size=block_size, block_table=block_table)
+            return
         topk_k = self.topk_buffers_k[0]
         stride_tokens = topk_k.shape[1]
         token_bytes = torch.tensor(
@@ -1087,8 +1375,81 @@ class SparseKVOffloadManager:
                 destinations = (dst_offsets + device_bases).reshape(-1)
                 self.copy_sfa_kv(sources, destinations, lengths_bytes.reshape(-1), count)
 
+    def _dense_fill_packed_c8_rows(self, dense_fills, *, block_size, block_table) -> None:
+        """Eager rollback to dense layout, with the actual layer byte stride."""
+        if block_size != SFA_C8_CACHE_BLOCK_SIZE:
+            raise ValueError("packed C8 dense restoration requires 128-token blocks")
+        device = self.packed_hot_caches[0].device
+        table = torch.as_tensor(block_table, dtype=torch.int64, device=device)
+        if table.ndim != 2:
+            raise ValueError("packed C8 dense restoration requires a two-dimensional block table")
+        stream = None if device.type == "cpu" else torch_npu.npu.current_stream()
+        for slot, (row, computed) in dense_fills.items():
+            if (
+                type(computed) is not int or not 0 <= computed <= self.topk_buffer_size
+                or not 0 <= slot < self.packed_hot_caches[0].shape[0]
+                or not 0 <= row < table.shape[0]
+            ):
+                raise ValueError("packed C8 dense restoration has invalid request geometry")
+            positions = torch.arange(computed, dtype=torch.int64, device=device)[None, :]
+            seq = torch.full((1,), computed, dtype=torch.int64, device=device)
+            for layer_id, host in enumerate(self.packed_caches_cpu):
+                handle = self.packed_cache_handles[self.offload_layer_names[layer_id]]
+                source, faults = translate_paged_rows(
+                    positions, table[row:row + 1], seq, block_size, host.shape[0],
+                )
+                require_packed_c8_valid_mapping(faults, self.packed_fault_state)
+                hot = self.packed_hot_caches[layer_id]
+                destination = slot * hot.shape[1] + positions.reshape(-1)
+                workspace = self.packed_copy_workspaces[layer_id]
+                workspace.prepare_rows(host, hot, source.reshape(-1).contiguous(), destination, handle.layout)
+                workspace.submit(offload.sparse_copy, stream=stream)
+
+    def _restore_packed_c8_tails(self, metadata, *, stream) -> None:
+        """Restore circular rollback tails without BF16 byte-offset metadata."""
+        source = getattr(metadata, "copy_sfa_tail_src", None)
+        destination = getattr(metadata, "copy_sfa_tail_dst", None)
+        lengths = getattr(metadata, "copy_sfa_tail_lengths", None)
+        if source is None or destination is None or lengths is None:
+            return
+        device = self.packed_hot_caches[0].device
+        if (
+            source.ndim != 2 or source.shape[1] != PACKED_C8_TAIL_BLOCKS
+            or source.shape != destination.shape or source.shape != lengths.shape
+            or any(tensor.device != device for tensor in (source, destination, lengths))
+            or any(tensor.dtype not in (torch.int32, torch.int64) for tensor in (source, destination, lengths))
+        ):
+            raise ValueError("packed C8 tail restoration has incompatible descriptor geometry")
+        source, destination, lengths = source.to(torch.int64), destination.to(torch.int64), lengths.to(torch.int64)
+        offsets = torch.arange(SFA_C8_CACHE_BLOCK_SIZE, dtype=torch.int64, device=device)
+        valid = offsets < lengths[..., None]
+        for layer_id, host in enumerate(self.packed_caches_cpu):
+            hot = self.packed_hot_caches[layer_id]
+            handle = self.packed_cache_handles[self.offload_layer_names[layer_id]]
+            host_capacity, hot_capacity = handle.layout.rows(host).shape[0], handle.layout.rows(hot).shape[0]
+            faults = (
+                (lengths < 0) | (lengths > SFA_C8_CACHE_BLOCK_SIZE)
+                | ((lengths > 0) & (
+                    (source < SFA_C8_CACHE_BLOCK_SIZE) | (source >= host_capacity)
+                    | (lengths > host_capacity - source.clamp(0, host_capacity))
+                    | (destination < 0) | (destination >= hot_capacity)
+                    | (lengths > hot_capacity - destination.clamp(0, hot_capacity))
+                ))
+            )
+            require_packed_c8_valid_mapping(faults, self.packed_fault_state)
+            safe = valid & ~faults[..., None]
+            # Clamp before adding offsets, including masked poisoned entries.
+            src = (source.clamp(0, host_capacity - 1)[..., None] + offsets).masked_fill(~safe, -1)
+            dst = (destination.clamp(0, hot_capacity - 1)[..., None] + offsets).masked_fill(~safe, -1)
+            workspace = self.packed_copy_workspaces[layer_id]
+            workspace.prepare_rows(host, hot, src.reshape(-1), dst.reshape(-1), handle.layout)
+            workspace.submit(offload.sparse_copy, stream=stream)
+
     def restore_copy_sfa_tails(self, metadata) -> None:
         """Copy the current tail descriptors for every layer. Used on prefix rollback."""
+        if hasattr(self, "packed_caches_cpu"):
+            self._restore_packed_c8_tails(metadata, stream=torch_npu.npu.current_stream())
+            return
         src_off = getattr(metadata, "copy_sfa_copy_src_offsets", None)
         dst_off = getattr(metadata, "copy_sfa_copy_dst_offsets", None)
         lengths = getattr(metadata, "copy_sfa_copy_lengths", None)
@@ -1109,6 +1470,38 @@ class SparseKVOffloadManager:
         if result not in (None, 0):
             raise RuntimeError(f"memfabric fused_copy_sfa tail H2D failed with result={result}")
 
+    def _initialize_paired_current_scatter(self) -> None:
+        self.fused_current_scatter = None
+        if not self.use_fused_overlap or self.max_num_tokens == 0 or not envs.VLLM_ASCEND_FSA_PAIRED_CURRENT_SCATTER:
+            return
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.current_kv_scatter import (
+            try_paired_current_scatter,
+            warmup_current_scatter,
+        )
+
+        warmup_current_scatter(self)
+        self.fused_current_scatter = try_paired_current_scatter
+
+    def _initialize_fused_writeback_descriptors(self) -> None:
+        self.fused_writeback_descriptor_builder = None
+        if (
+            not self.use_fused_overlap
+            or self.tp_rank != 0
+            or self.max_num_tokens == 0
+            or not envs.VLLM_ASCEND_FSA_FUSED_WRITEBACK_DESCRIPTORS
+        ):
+            return
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.writeback_descriptors import (
+            build_writeback_descriptors,
+            warmup_writeback_descriptors,
+        )
+
+        warmup_writeback_descriptors(self)
+        self.fused_writeback_descriptor_builder = build_writeback_descriptors
+        # The fused builder regenerates descriptors; capture-layout reuse applies
+        # only to the unfused path, avoiding two competing descriptor strategies.
+        self.fused_reuse_writeback_layout = False
+
     def offload_new_kv(
         self,
         layer_name: str,
@@ -1125,6 +1518,17 @@ class SparseKVOffloadManager:
         if not has_prefill and k is not None and v is not None and self.use_fused_overlap:
             layer_id = self._get_offload_layer_id(layer_name)
             self.current_kv_by_layer[layer_id] = (k, v)
+        if (
+            capturing
+            and not has_prefill
+            and self.tp_rank == 0
+            and self.use_fused_overlap
+            and getattr(self, "fused_reuse_writeback_layout", False)
+        ):
+            capture_token = getattr(get_forward_context(), "ascend_graph_capture_token", None)
+            if capture_token is not getattr(self, "fused_writeback_capture_token", None):
+                self.fused_writeback_capture_token = capture_token
+                self.fused_writeback_layouts = {}
         use_side_stream = self.tp_rank == 0 and self.use_fused_overlap and capturing and not has_prefill
         if not use_side_stream:
             self._offload_new_kv_on_current_stream(
@@ -1136,6 +1540,7 @@ class SparseKVOffloadManager:
                 k,
                 v,
                 has_prefill,
+                capturing=capturing,
             )
             return
 
@@ -1151,6 +1556,7 @@ class SparseKVOffloadManager:
                 k,
                 v,
                 has_prefill,
+                capturing=capturing,
             )
 
     def _offload_new_kv_on_current_stream(
@@ -1204,8 +1610,68 @@ class SparseKVOffloadManager:
             raise ValueError(
                 f"Sparse KV offload CPU K/V pools have incompatible token capacities: k={num_k_slots}, v={num_v_slots}"
             )
-        valid = (slots >= 0) & (slots < num_k_slots)
-        safe_slots = slots.clamp(min=0, max=num_k_slots - 1)
+        descriptor_builder = getattr(self, "fused_writeback_descriptor_builder", None)
+        if (
+            self.use_fused_overlap
+            and not has_prefill
+            and descriptor_builder is not None
+            and token_count > 0
+            and num_k_slots < FSA_WRITEBACK_MAX_TOKEN_CAPACITY
+            and k.dtype == torch.bfloat16
+            and v.dtype == torch.bfloat16
+        ):
+            k_rows = k.reshape(-1, self.token_size_bytes_k // k.element_size()).contiguous()
+            v_rows = v.reshape(-1, self.token_size_bytes_v // v.element_size()).contiguous()
+            if k_rows.shape[0] != token_count or v_rows.shape[0] != token_count:
+                raise ValueError("decode K/V row counts must match slot_mapping")
+            descriptor_builder(
+                slots,
+                k_rows,
+                v_rows,
+                self.d2h_src_ptrs_npu,
+                self.d2h_dst_ptrs_npu,
+                self.d2h_lengths_npu,
+                self.d2h_size_npu,
+                num_k_slots,
+                k_cache_cpu.data_ptr(),
+                v_cache_cpu.data_ptr(),
+                self.token_size_bytes_k,
+                self.token_size_bytes_v,
+            )
+            result = offload.sparse_copy(
+                self.d2h_src_ptrs_npu,
+                self.d2h_dst_ptrs_npu,
+                self.d2h_lengths_npu,
+                self.d2h_size_npu,
+                device,
+            )
+            if result not in (None, 0):
+                raise RuntimeError(f"memfabric D2H sparse_copy failed with result={result}")
+            return
+        layout_cache = None
+        cached_layout = None
+        if (
+            capturing
+            and not has_prefill
+            and getattr(self, "fused_reuse_writeback_layout", False)
+            and getattr(self, "fused_writeback_capture_token", None) is not None
+            and getattr(get_forward_context(), "ascend_graph_capture_token", None) is self.fused_writeback_capture_token
+        ):
+            layout_cache = self.fused_writeback_layouts
+            layout_key = (
+                id(slot_mapping),
+                num_k_slots,
+                self.token_size_bytes_k,
+                self.token_size_bytes_v,
+                device,
+                torch_npu.npu.current_stream().npu_stream,
+            )
+            cached_layout = layout_cache.get(layout_key)
+        if cached_layout is None:
+            valid = (slots >= 0) & (slots < num_k_slots)
+            safe_slots = slots.clamp(min=0, max=num_k_slots - 1)
+        else:
+            _, valid, safe_slots, key_offsets, rope_offsets = cached_layout
 
         if has_prefill:
             assert k_cache_npu is not None and v_cache_npu is not None
@@ -1225,8 +1691,16 @@ class SparseKVOffloadManager:
             src_k = int(k_rows.data_ptr()) + token_indices * self.token_size_bytes_k
             src_v = int(v_rows.data_ptr()) + token_indices * self.token_size_bytes_v
 
-        dst_k = int(k_cache_cpu.data_ptr()) + safe_slots * self.token_size_bytes_k
-        dst_v = int(v_cache_cpu.data_ptr()) + safe_slots * self.token_size_bytes_v
+        if layout_cache is None:
+            dst_k = int(k_cache_cpu.data_ptr()) + safe_slots * self.token_size_bytes_k
+            dst_v = int(v_cache_cpu.data_ptr()) + safe_slots * self.token_size_bytes_v
+        else:
+            if cached_layout is None:
+                key_offsets = safe_slots * self.token_size_bytes_k
+                rope_offsets = safe_slots * self.token_size_bytes_v
+                layout_cache[layout_key] = (slot_mapping, valid, safe_slots, key_offsets, rope_offsets)
+            dst_k = int(k_cache_cpu.data_ptr()) + key_offsets
+            dst_v = int(v_cache_cpu.data_ptr()) + rope_offsets
         self.d2h_src_ptrs_npu[:token_count].copy_(src_k)
         self.d2h_src_ptrs_npu[token_count : 2 * token_count].copy_(src_v)
         self.d2h_dst_ptrs_npu[:token_count].copy_(dst_k)
@@ -1274,6 +1748,7 @@ class SparseKVOffloadManager:
             plan_start:FSA_SELECTION_MEMBERSHIP_REQUIRER_COLUMNS,
         ]
         encoded_plan_stride = selection_membership_map.stride(0)
+        async_plan = capturing or self.fused_async_plan
 
         owner_layer_id = self.fused_overlap_plan_owner_layer_id
         owner_map = self.fused_overlap_plan_membership_map
@@ -1288,6 +1763,8 @@ class SparseKVOffloadManager:
         if can_reuse_owner_plan:
             assert owner_map is not None
             if selection_membership_map.data_ptr() != owner_map.data_ptr():
+                if self.fused_async_plan and not capturing:
+                    self.fused_plan_stream.synchronize()
                 if capturing:
                     torch_npu.npu.current_stream().wait_stream(self.fused_plan_stream)
                 plan_storage.copy_(
@@ -1332,15 +1809,23 @@ class SparseKVOffloadManager:
                 self.lru_visible_seq_lens_ptr,
             )
 
-        if capturing:
+        def copy_inputs(non_blocking: bool) -> None:
+            for target, tensor in (
+                (self.lru_topk_indices_cpu, topk_indices_npu),
+                (self.lru_req_ids_cpu, req_ids_npu),
+                (self.lru_stable_prefix_lens_cpu, stable_prefix_lens_npu),
+                (self.lru_visible_seq_lens_cpu, visible_seq_lens_npu),
+            ):
+                target[:num_tokens].copy_(tensor, non_blocking=non_blocking)
+                if non_blocking and not capturing:
+                    tensor.record_stream(self.fused_plan_stream)
+
+        if async_plan:
             plan_inputs_ready = torch_npu.npu.current_stream().record_event()
             with torch_npu.npu.stream(self.fused_plan_stream):
                 self.fused_plan_stream.wait_event(plan_inputs_ready)
                 if self.tp_rank == 0:
-                    self.lru_topk_indices_cpu[:num_tokens].copy_(topk_indices_npu, non_blocking=True)
-                    self.lru_req_ids_cpu[:num_tokens].copy_(req_ids_npu, non_blocking=True)
-                    self.lru_stable_prefix_lens_cpu[:num_tokens].copy_(stable_prefix_lens_npu, non_blocking=True)
-                    self.lru_visible_seq_lens_cpu[:num_tokens].copy_(visible_seq_lens_npu, non_blocking=True)
+                    copy_inputs(non_blocking=True)
                     run_planner(enqueue=True)
                     self.fused_plan_current_linear_slots_npu[:num_tokens].copy_(
                         self.lru_physical_row_workspace[
@@ -1348,6 +1833,8 @@ class SparseKVOffloadManager:
                         ],
                         non_blocking=True,
                     )
+                    if capturing and self.tp_size > 1:
+                        self.fused_plan_stream.wait_stream(self.current_kv_save_stream)
                 self.tp_group.broadcast(self.fused_plan_metadata_npu, src=0)
             self.fused_overlap_plan_owner_layer_id = layer_id
             self.fused_overlap_plan_topk = self.topk
@@ -1359,10 +1846,7 @@ class SparseKVOffloadManager:
         if self.tp_rank == 0:
             self.fused_plan_status_npu.zero_()
             try:
-                self.lru_topk_indices_cpu[:num_tokens].copy_(topk_indices_npu)
-                self.lru_req_ids_cpu[:num_tokens].copy_(req_ids_npu)
-                self.lru_stable_prefix_lens_cpu[:num_tokens].copy_(stable_prefix_lens_npu)
-                self.lru_visible_seq_lens_cpu[:num_tokens].copy_(visible_seq_lens_npu)
+                copy_inputs(non_blocking=False)
                 run_planner(enqueue=False)
                 self.fused_plan_current_linear_slots_npu[:num_tokens].copy_(
                     self.lru_physical_row_workspace[
@@ -1454,8 +1938,12 @@ class SparseKVOffloadManager:
         current_kv = self.current_kv_by_layer.get(layer_id)
         if current_kv is None:
             raise RuntimeError(f"current decode K/V is unavailable for fused layer {layer_name}")
-        if capturing:
+        if capturing or self.fused_async_plan:
             torch_npu.npu.current_stream().wait_stream(self.fused_plan_stream)
+        if self.tp_rank == 0 and capturing:
+            torch_npu.npu.current_stream().wait_stream(self.current_kv_save_stream)
+        if capturing and self.tp_size > 1 and layer_id != self.fused_overlap_plan_owner_layer_id:
+            self.tp_group.broadcast(self.fused_plan_status_npu, src=0)
         current_k, current_rope = current_kv
         current_k = current_k.reshape(-1, selection_kv_cache.shape[-1])[:num_tokens]
         current_rope = current_rope.reshape(-1, selection_k_rope.shape[-1])[:num_tokens]
@@ -1463,6 +1951,9 @@ class SparseKVOffloadManager:
         indices = linear_slots.view(-1, 1)
         flat_kv = selection_kv_cache.reshape(-1, selection_kv_cache.shape[-1])
         flat_rope = selection_k_rope.reshape(-1, selection_k_rope.shape[-1])
+        paired_scatter = getattr(self, "fused_current_scatter", None)
+        if paired_scatter is not None and paired_scatter(linear_slots, current_k, current_rope, flat_kv, flat_rope):
+            return
         torch_npu.npu_scatter_nd_update_(flat_kv, indices, current_k)
         torch_npu.npu_scatter_nd_update_(flat_rope, indices, current_rope)
 

@@ -18,6 +18,7 @@ import torch
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, custom_kv_rmsnorm_rope
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.packed_c8 import PackedC8Layout
 
 from .test_kv_quant_sparse_flash_attention_vllm import BF16_ATOL, BF16_RTOL, _run_custom_op
 
@@ -355,6 +356,8 @@ def test_rope0_python_quant_cache_attention_pipeline(dtype):
     impl = SimpleNamespace(
         enable_sparse_sfa_c8=True,
         enable_sparse_sfa_turboquant=False,
+        uses_packed_sfa_main_cache=True,
+        sfa_c8_cache_layout=PackedC8Layout(NOPE_DIM, 0, QUANT_TILE_SIZE),
         qk_rope_head_dim=0,
         sfa_qsfa_packed_kv_head_dim=packed_dim,
         sfa_qsfa_tile_size=QUANT_TILE_SIZE,

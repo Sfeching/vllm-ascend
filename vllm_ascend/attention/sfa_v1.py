@@ -51,6 +51,7 @@ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
 )
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.packed_c8 import PackedC8CacheBuffers, PackedC8Layout
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     OFFLOAD_K_CACHE_NPU_INDEX,
     OFFLOAD_KV_CACHE_TUPLE_LEN,
@@ -841,6 +842,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
         self.sfa_qsfa_tile_size = SFA_QSFA_TILE_SIZE
         self.sfa_qsfa_packed_kv_head_dim = 0
+        self.sfa_c8_cache_layout: PackedC8Layout | None = None
         self.sfa_qsfa_k_nope_clip_alpha: torch.Tensor | None = None
         self.sfa_qsfa_kr_cache_dummy: torch.Tensor | None = None
 
@@ -895,6 +897,10 @@ class AscendSFAImpl(MLAAttentionImpl):
                 self.qk_rope_head_dim,
                 self.sfa_qsfa_tile_size,
             )
+            if self.c8_cache_dtype == torch.int8:
+                self.sfa_c8_cache_layout = PackedC8Layout(
+                    self.kv_lora_rank, self.qk_rope_head_dim, self.sfa_qsfa_tile_size
+                )
         # Shared signed-Hadamard transform plus the ops-nn quantizer.
         self.turboquant = TurboQuantLatent() if self.enable_sparse_sfa_turboquant else None
         self.preprocess_type = PreprocessType.NATIVE
@@ -1736,15 +1742,20 @@ class AscendSFAImpl(MLAAttentionImpl):
             assert k_pe is not None
             assert k_nope is not None
             assert knope_scale is not None
-            packed_kv = torch.cat(
-                [
-                    k_nope.view(-1, k_nope.shape[-1]),
-                    # Flatten leading dimensions even when the RoPE feature dimension is zero.
-                    k_pe.flatten(0, -2),
-                    knope_scale.view(-1, knope_scale.shape[-1]),
-                ],
-                dim=-1,
-            )
+            c8_layout = getattr(self, "sfa_c8_cache_layout", None)
+            if c8_layout is not None:
+                packed_kv = c8_layout.pack_byte_components(k_nope, k_pe, knope_scale)
+            else:
+                # TQ4 and A5 FP8 retain their independent native layout.
+                packed_kv = torch.cat(
+                    [
+                        k_nope.view(-1, k_nope.shape[-1]),
+                        # Flatten leading dimensions even when the RoPE feature dimension is zero.
+                        k_pe.flatten(0, -2),
+                        knope_scale.view(-1, knope_scale.shape[-1]),
+                    ],
+                    dim=-1,
+                )
             packed_head_dim = self.sfa_qsfa_packed_kv_head_dim
             assert packed_kv.shape[-1] == packed_head_dim
             assert kv_cache is not None
@@ -1858,6 +1869,17 @@ class AscendSFAImpl(MLAAttentionImpl):
         main_cache = kv_cache
         if main_cache is None:
             return None
+        if isinstance(main_cache, PackedC8CacheBuffers):
+            if main_cache.layout != self.sfa_c8_cache_layout:
+                raise RuntimeError(f"SFA packed offload handle has the wrong layer layout: {self.layer_name}.")
+            # Debug prefill writes the paged main cache; decode-only offload
+            # composes the hot backing with the independent resident indexer.
+            # Its indices must be translated by the offload attention path,
+            # which remains guarded until that integration is complete.
+            backing = main_cache.device_pages
+            if backing is None:
+                backing = main_cache.hot
+            main_cache = (backing,)
         if self.qk_rope_head_dim == 0:
             # The page-strided allocator may retain an empty RoPE view for
             # the common MLA layout. It owns no storage and is not an input

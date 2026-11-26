@@ -294,6 +294,7 @@ class SFAPDRD2HScheduler:
         # req_ids awaiting their first build_connector_meta seed (so the worker
         # can build request_map for get_finished even while async-waiting KV).
         self._reqs_need_recv: set[str] = set()
+        self._target_pending_recv: set[str] = set()
         self._dspark_pending_recv: set[str] = set()
         self._deferred_finished_req_ids: set[str] = set()
         self.executor = ThreadPoolExecutor(32)
@@ -370,6 +371,8 @@ class SFAPDRD2HScheduler:
         main_block_ids = list(block_ids_by_group[self.main_group_idx])
         indexer_block_ids = list(block_ids_by_group[self.indexer_group_idx])
         self._request_trackers[request.request_id] = (main_block_ids, indexer_block_ids)
+        if num_external_tokens > 0:
+            self._target_pending_recv.add(request.request_id)
         dspark_context_descriptor = None
         dspark_draft_block_ids_by_group = None
         if getattr(self, "_dspark_context_groups", ()):
@@ -503,7 +506,7 @@ class SFAPDRD2HScheduler:
         request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        if request.request_id in self._dspark_pending_recv:
+        if request.request_id in self._target_pending_recv or request.request_id in self._dspark_pending_recv:
             # Let the existing rendezvous and reads drain naturally. vLLM
             # retains the KV blocks; retain the connector's destinations too.
             self._deferred_finished_req_ids.add(request.request_id)
@@ -513,6 +516,7 @@ class SFAPDRD2HScheduler:
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         completed = set(connector_output.finished_recving or ())
+        self._target_pending_recv.difference_update(completed)
         self._dspark_pending_recv.difference_update(completed)
         for request_id in completed & self._deferred_finished_req_ids:
             self._cleanup_finished_request(request_id)
@@ -522,6 +526,7 @@ class SFAPDRD2HScheduler:
         self._request_trackers.pop(request_id, None)
         getattr(self, "_dspark_context_requests", {}).pop(request_id, None)
         self._reqs_need_recv.discard(request_id)
+        self._target_pending_recv.discard(request_id)
         self._dspark_pending_recv.discard(request_id)
         self._deferred_finished_req_ids.discard(request_id)
         copy_sfa_bindings = getattr(self, "_copy_sfa_bindings", None)

@@ -79,6 +79,22 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Non-sensitive FSA planner stream: 1 (default) enables eager async planning;
+    # 0 retains synchronous eager planning. Graph capture always uses the stream.
+    "VLLM_ASCEND_FSA_ASYNC_PLAN": lambda: _strict_binary_env("VLLM_ASCEND_FSA_ASYNC_PLAN", "1"),
+    # Non-sensitive capture-scoped writeback layout reuse: 0 or 1, default 1.
+    "VLLM_ASCEND_FSA_REUSE_WRITEBACK_LAYOUT": lambda: _strict_binary_env("VLLM_ASCEND_FSA_REUSE_WRITEBACK_LAYOUT", "1"),
+    # Non-sensitive descriptor fusion, retaining MemFabric copy: 0 or 1, default 1.
+    "VLLM_ASCEND_FSA_FUSED_WRITEBACK_DESCRIPTORS": lambda: _strict_binary_env(
+        "VLLM_ASCEND_FSA_FUSED_WRITEBACK_DESCRIPTORS", "1"
+    ),
+    # Non-sensitive paired K/Rope scatter with native fallback: 0 or 1, default 1.
+    "VLLM_ASCEND_FSA_PAIRED_CURRENT_SCATTER": lambda: _strict_binary_env("VLLM_ASCEND_FSA_PAIRED_CURRENT_SCATTER", "1"),
+    # Non-sensitive device-value checks: default 1 preserves v0.30 validation.
+    # 0 disables optional device checks for a separately validated experiment.
+    "VLLM_ASCEND_FSA_VALIDATE_DEVICE_METADATA": lambda: _strict_binary_env(
+        "VLLM_ASCEND_FSA_VALIDATE_DEVICE_METADATA", "1"
+    ),
     # Emit per-layer KVPool ranged transfer audit events. Default: 0 (disabled).
     # Valid values: 0 or 1. This configuration is not sensitive.
     "VLLM_ASCEND_KVPOOL_RANGE_DEBUG": lambda: _strict_binary_env("VLLM_ASCEND_KVPOOL_RANGE_DEBUG"),

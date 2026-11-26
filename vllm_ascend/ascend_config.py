@@ -1011,10 +1011,16 @@ class AscendConfig:
 
     def _validate_sparse_packed_kv_offload_compatibility(self) -> None:
         if self.sparse_kv_offload_config.enabled and self.uses_packed_sfa_main_cache:
-            raise NotImplementedError(
-                "Sparse KV offload does not support packed SFA main caches (C8 or TQ4). "
-                "Sparse LI C8 is supported because the indexer cache remains device-resident."
-            )
+            if (
+                not self.enable_sparse_sfa_c8
+                or self.enable_sparse_sfa_turboquant
+                or not self.sparse_kv_offload_config.use_fused_copy_sfa
+            ):
+                raise NotImplementedError(
+                    "Sparse KV offload for packed SFA main caches requires C8 and the "
+                    "LIM byte-copy/native quant attention path; TQ4 and fused-overlap "
+                    "are not supported. The indexer cache remains device-resident."
+                )
 
     @classmethod
     def _check_mooncake_c8_kv_cache_quant(cls, vllm_config: VllmConfig) -> None:
@@ -1693,6 +1699,15 @@ class SparseKVOffloadConfig:
     keep_device_kv_cache: bool = False
     topk: int = dataclasses.field(default=0, init=False)
     use_fused_overlap: bool = False
+    # Per-worker overlap planner budget, further limited by CPU affinity.
+    lru_max_threads: int = 8
+
+    @field_validator("lru_max_threads", mode="before")
+    @classmethod
+    def _validate_lru_max_threads(cls, value: Any) -> int:
+        if type(value) is not int or value <= 0:
+            raise ValueError("sparse_kv_offload_config.lru_max_threads must be a positive integer")
+        return value
 
     @property
     def use_fused_copy_sfa(self) -> bool:

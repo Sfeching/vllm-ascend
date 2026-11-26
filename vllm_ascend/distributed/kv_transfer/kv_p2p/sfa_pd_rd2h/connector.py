@@ -24,6 +24,9 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.cache_mode import (
+    resolve_producer_kv_cache_mode,
+)
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextReceiver,
 )
@@ -56,6 +59,7 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
     """
 
     supports_layerwise_buffer_reuse = True
+    producer_kv_cache_mode = "auto"
 
     def __init__(
         self,
@@ -68,6 +72,9 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         self.is_producer = vllm_config.kv_transfer_config.is_kv_producer
         self.is_consumer = vllm_config.kv_transfer_config.is_kv_consumer
+        self.producer_kv_cache_mode = resolve_producer_kv_cache_mode(
+            self.kv_role, vllm_config.kv_transfer_config.kv_connector_extra_config
+        )
         self.requires_full_blocks_on_update_after_alloc = role == KVConnectorRole.SCHEDULER and self.is_producer
         # SFA path is layer-wise on both sides.
         self.use_layerwise = vllm_config.kv_transfer_config.kv_connector_extra_config.get("use_layerwise", True)
@@ -265,9 +272,9 @@ class SfaRemoteD2HConnector(KVConnectorBase_V1, SupportsHMA):
             hook(layer_name, self._get_connector_metadata())
 
     def wait_for_save(self):
-        # Decode KV writes are synchronized by SparseKVOffloadManager. P-side
-        # completion is tracked by READ_DONE/storage_send_done_events.
-        if self.is_consumer and self.connector_worker is not None:
+        # A resident producer has no AscendStore completion barrier. Wait for
+        # remote reads before the runner returns and the scheduler frees KV.
+        if (self.is_consumer or self.producer_kv_cache_mode == "resident") and self.connector_worker is not None:
             self.connector_worker.wait_for_save()
 
     def get_copy_sfa_slot_bindings(self) -> dict[str, int]:

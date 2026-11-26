@@ -18,6 +18,7 @@ from vllm.utils.network_utils import make_zmq_path
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextDescriptor,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.cp_transfer import chunk_blocks
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
     DSPARK_DRAFT_KV,
     DSPARK_DRAFT_KV_ACK,
@@ -47,6 +48,9 @@ class ProducerSendState:
     layer_storage_slots: dict[int, tuple[int, ...]]
     producer_pp_rank: int = 0
     producer_pp_size: int = 1
+    producer_cp_size: int = 1
+    producer_cp_rank: int = 0
+    cp_interleave_tokens: int = 128
 
 
 @dataclass
@@ -370,6 +374,11 @@ class MembPullSendingThread(threading.Thread):
             )
             start_block = transferred_tokens // block_size
             computed_tokens = max(int(rm.local_computed_tokens or 0), 0)
+            if self._state.producer_cp_size > 1:
+                return chunk_blocks(
+                    all_block_ids, transferred_tokens, computed_tokens, rm.chunk_finish,
+                    block_size, self._state.producer_cp_size,
+                )
             if rm.chunk_finish:
                 end_block = (computed_tokens + block_size - 1) // block_size
             else:
@@ -407,6 +416,7 @@ class MembPullSendingThread(threading.Thread):
                             p_indexer_block_ids,
                             main_start_block,
                             indexer_start_block,
+                            int(rm.local_computed_tokens or 0),
                         )
                     )
                 if chunk_done:
@@ -471,6 +481,15 @@ class MembPullSendingThread(threading.Thread):
                 "tensor_group_idx": list(meta.tensor_group_idx),
                 "main_tensor_count": meta.main_tensor_count,
                 "has_indexer": meta.has_indexer,
+                "main_cache_format": meta.main_cache_format,
+                "main_cache_dims": list(meta.main_cache_dims),
+                "component_capacity_bytes": list(meta.component_capacity_bytes),
+                "source_cp_size": self._state.producer_cp_size,
+                "source_cp_rank": self._state.producer_cp_rank,
+                "cp_interleave_tokens": self._state.cp_interleave_tokens,
+                "source_block_tokens": [
+                    self._state.block_sizes[group] for group in meta.tensor_group_idx
+                ],
             }
         dealer.send(
             encoder.encode(

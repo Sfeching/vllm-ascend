@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.cp_transfer import reconstruct_rows
+
 import logging
 import math
 import threading
@@ -38,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
     CopySfaTailDest,
     DSparkDraftKVStatus,
 )
+from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.packed_c8 import PackedC8Layout
 
 READ_THREAD_POLL_TIMEOUT_MS = 100
 THREAD_SHUTDOWN_TIMEOUT_SECONDS = 5.0
@@ -51,13 +54,18 @@ class ConsumerReadState:
     tp_size: int
     layer_metadata: dict[str, Any]
     main_name_to_idx: dict[str, int]
-    cpu_pools: list[tuple[Any, Any] | None]
-    main_gva_bases: list[tuple[int, int]]
-    main_block_lens: list[tuple[int, int]]
+    cpu_pools: list[tuple[Any, ...] | None]
+    main_gva_bases: list[tuple[int, ...]]
+    main_block_lens: list[tuple[int, ...]]
     indexer_tensors: list[Any | None]
     indexer_scale_tensors: list[Any | None]
     dest_blocks_by_req: dict[str, tuple[list[int], list[int]]]
     get_offload_layer_id: Callable[[str], int]
+    main_cache_format: str = "bf16_pair"
+    main_cache_dims: tuple[int, ...] = ()
+    main_cache_dims_by_layer: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    topk_main_bases: list[tuple[int, ...]] = field(default_factory=list)
+    topk_num_rows: int = 0
     copy_sfa_tail_by_req: dict[str, CopySfaTailDest] = field(default_factory=dict)
     topk_k_bases: list[int] = field(default_factory=list)
     topk_v_bases: list[int] = field(default_factory=list)
@@ -279,6 +287,7 @@ class MembPullReadThread(threading.Thread):
                                 list(entry[2] if len(entry) > 2 else entry[1]),
                                 int(entry[3]) if len(entry) > 3 else 0,
                                 int(entry[4]) if len(entry) > 4 else 0,
+                                int(entry[5]) if len(entry) > 5 else None,
                             )
                             for entry in msg[3]
                         ]
@@ -533,26 +542,72 @@ class MembPullReadThread(threading.Thread):
         p_base_addrs = p_meta["base_addrs"]
         p_block_len = p_meta["block_len"]
         p_block_size_scale = p_meta.get("block_size_scale", [1] * len(p_base_addrs))
-        main_tensor_count = int(p_meta.get("main_tensor_count", 2))
-        if main_tensor_count != 2 or len(p_base_addrs) < main_tensor_count:
+        cp_size = p_meta.get("source_cp_size", 1)
+        cp_rank = p_meta.get("source_cp_rank", 0)
+        cp_interleave = p_meta.get("cp_interleave_tokens", 128)
+        cp_block_tokens = p_meta.get("source_block_tokens")
+        if type(cp_size) is not int or cp_size < 1:
+            raise ValueError("Invalid source CP size")
+        if cp_size > 1:
+            if (type(cp_size) is not int or type(cp_rank) is not int
+                    or not 0 <= cp_rank < cp_size
+                    or not isinstance(cp_block_tokens, (tuple, list))
+                    or len(cp_block_tokens) != len(p_base_addrs)
+                    or any(type(n) is not int or n <= 0 for n in cp_block_tokens)
+                    or type(cp_interleave) is not int or cp_interleave <= 0):
+                raise ValueError("Invalid source CP geometry")
+        main_tensor_count = p_meta.get("main_tensor_count", 2)
+        cache_format = p_meta.get("main_cache_format", "bf16_pair")
+        cache_dims = tuple(p_meta.get("main_cache_dims", ()))
+        d_cache_dims = state.main_cache_dims_by_layer.get(layer_name, state.main_cache_dims)
+        expected_count = 1 if state.main_cache_format == "sfa_c8_v1" else 2
+        if (
+            cache_format != state.main_cache_format or cache_dims != d_cache_dims
+            or cache_format not in ("bf16_pair", "sfa_c8_v1")
+            or type(main_tensor_count) is not int or main_tensor_count != expected_count
+            or len(p_base_addrs) < main_tensor_count
+            or len(p_block_len) != len(p_base_addrs) or len(p_block_size_scale) != len(p_base_addrs)
+        ):
             raise RuntimeError(
-                f"MembPull P metadata for {layer_name} must expose two main K/V "
-                f"tensors, got main_tensor_count={main_tensor_count}, "
-                f"total={len(p_base_addrs)}"
+                f"MembPull main cache layout mismatch for {layer_name}: "
+                f"P={cache_format}/{cache_dims}/{main_tensor_count}, "
+                f"D={state.main_cache_format}/{d_cache_dims}/{expected_count}"
             )
+        if any(type(value) is not int or value <= 0 for value in (*p_base_addrs, *p_block_len, *p_block_size_scale)):
+            raise RuntimeError(f"MembPull invalid component address or byte stride for {layer_name}")
+        capacities = p_meta.get("component_capacity_bytes")
+        source_block_capacities = None
+        if cache_format == "sfa_c8_v1" or capacities:
+            if not isinstance(capacities, (list, tuple)) or len(capacities) != len(p_base_addrs):
+                raise RuntimeError(f"MembPull missing or incomplete component capacity for {layer_name}")
+            address_limit = (1 << 63) - 1
+            external_strides = tuple(size * scale for size, scale in zip(p_block_len, p_block_size_scale))
+            for base, capacity, stride in zip(p_base_addrs, capacities, external_strides):
+                if (
+                    type(capacity) is not int or capacity <= 0 or capacity % stride
+                    or base > address_limit - capacity
+                ):
+                    raise RuntimeError(f"MembPull invalid component capacity or address range for {layer_name}")
+            source_block_capacities = tuple(size // stride for size, stride in zip(capacities, external_strides))
         p_has_indexer = bool(p_meta.get("has_indexer", len(p_base_addrs) > main_tensor_count))
 
         try:
-            k_cpu_ptr, v_cpu_ptr = state.main_gva_bases[offload_id]
-            d_k_len, d_v_len = state.main_block_lens[offload_id]
+            cpu_ptrs = state.main_gva_bases[offload_id]
+            d_lens = state.main_block_lens[offload_id]
         except IndexError as error:
             raise RuntimeError(f"MembPull shared CPU pool metadata is missing for {layer_name}") from error
-        p_k_len = p_block_len[0] * p_block_size_scale[0]
-        p_v_len = p_block_len[1] * p_block_size_scale[1]
-        if (p_k_len, p_v_len) != (d_k_len, d_v_len):
+        p_lens = tuple(p_block_len[i] * p_block_size_scale[i] for i in range(main_tensor_count))
+        if len(cpu_ptrs) != main_tensor_count or p_lens != tuple(d_lens):
             raise RuntimeError(
-                f"MembPull main KV layout mismatch for {layer_name}: P=({p_k_len}, {p_v_len}), D=({d_k_len}, {d_v_len})"
+                f"MembPull main KV layout mismatch for {layer_name}: P={p_lens}, D={d_lens}"
             )
+        if cache_format == "sfa_c8_v1":
+            try:
+                layout = PackedC8Layout(*cache_dims)
+            except (ValueError, TypeError) as error:
+                raise RuntimeError(f"MembPull invalid packed C8 dimensions for {layer_name}") from error
+            if p_lens != (state.block_size * layout.row_bytes,):
+                raise RuntimeError(f"MembPull packed C8 block stride disagrees with field dimensions for {layer_name}")
         d_indexer = state.indexer_tensors[pool_idx]
         if p_has_indexer != (d_indexer is not None):
             raise RuntimeError(
@@ -569,16 +624,17 @@ class MembPullReadThread(threading.Thread):
             p_dsa_len = p_block_len[indexer_pos] * p_block_size_scale[indexer_pos]
             d_dsa_row_len = d_indexer.element_size() * math.prod(d_indexer.shape[1:])
             d_dsa_len = d_dsa_row_len * (d_indexer.shape[0] // state.num_blocks)
-            if p_dsa_len != d_dsa_len:
+            if p_dsa_len != d_dsa_len * cp_size:
                 raise RuntimeError(
                     f"MembPull indexer layout mismatch for {layer_name}: "
                     f"P external block bytes={p_dsa_len}, D={d_dsa_len}"
                 )
             indexer = {
                 "p_dsa_base": p_base_addrs[indexer_pos],
-                "block_len": p_dsa_len,
+                "block_len": d_dsa_len,
                 "d_base": d_indexer.data_ptr(),
                 "shape": tuple(d_indexer.shape),
+                "source_block_len": p_dsa_len,
             }
 
         scale = None
@@ -590,6 +646,9 @@ class MembPullReadThread(threading.Thread):
             raise RuntimeError(
                 f"MembPull indexer scale presence mismatch for {layer_name}: P={p_has_scale}, D={d_has_scale}"
             )
+        expected_components = main_tensor_count + int(p_has_indexer) + int(d_has_scale)
+        if len(p_base_addrs) > expected_components or (d_has_scale and not p_has_indexer):
+            raise RuntimeError(f"MembPull unexpected extra cache component for {layer_name}")
 
         if scale_tensor is not None:
             if len(p_base_addrs) <= scale_pos:
@@ -599,7 +658,7 @@ class MembPullReadThread(threading.Thread):
                 d_scale_row_len = scale_tensor.element_size() * math.prod(scale_tensor.shape[1:])
                 d_scale_factor = scale_tensor.shape[0] // state.num_blocks
                 d_scale_len = d_scale_row_len * d_scale_factor
-                if p_scale_len != d_scale_len:
+                if p_scale_len != d_scale_len * cp_size:
                     scale = {
                         "error": "layout_mismatch",
                         "p_scale_len": p_scale_len,
@@ -608,23 +667,62 @@ class MembPullReadThread(threading.Thread):
                 else:
                     scale = {
                         "p_scale_base": p_base_addrs[scale_pos],
-                        "block_len": p_scale_len,
+                        "block_len": d_scale_len,
                         "d_scale_base": scale_tensor.data_ptr(),
+                        "source_block_len": p_scale_len,
                     }
 
-        return {
+        result = {
             "layer_name": layer_name,
             "pool_idx": pool_idx,
             "offload_id": offload_id,
-            "p_k_base": p_base_addrs[0],
-            "p_v_base": p_base_addrs[1],
-            "p_k_len": p_block_len[0] * p_block_size_scale[0],
-            "p_v_len": p_block_len[1] * p_block_size_scale[1],
-            "k_cpu_ptr": k_cpu_ptr,
-            "v_cpu_ptr": v_cpu_ptr,
+            "main_components": tuple(zip(p_base_addrs[:main_tensor_count], cpu_ptrs, p_lens)),
             "indexer": indexer,
             "scale": scale,
+            "source_block_capacities": source_block_capacities,
+            "main_tensor_count": main_tensor_count,
+            "source_cp_size": cp_size,
+            "source_cp_rank": cp_rank,
+            "cp_interleave_tokens": cp_interleave,
+            "source_block_tokens": cp_block_tokens,
         }
+        if main_tensor_count == 2:
+            # Preserve the BF16 diagnostic fields and legacy descriptor fixtures.
+            result.update(
+                p_k_base=p_base_addrs[0], p_v_base=p_base_addrs[1],
+                p_k_len=p_lens[0], p_v_len=p_lens[1],
+                k_cpu_ptr=cpu_ptrs[0], v_cpu_ptr=cpu_ptrs[1],
+            )
+        return result
+
+    @staticmethod
+    def _main_components(layer: dict[str, Any]) -> tuple[tuple[int, int | None, int], ...]:
+        if "main_components" in layer:
+            return layer["main_components"]
+        return (
+            (layer["p_k_base"], layer["k_cpu_ptr"], layer["p_k_len"]),
+            (layer["p_v_base"], layer["v_cpu_ptr"], layer["p_v_len"]),
+        )
+
+    def _hot_component_bases(self, layer: dict[str, Any], pool_slot: int) -> tuple[int, ...]:
+        state = self._state
+        if state.topk_main_bases:
+            layer_id = layer["offload_id"]
+            if layer_id >= len(state.topk_main_bases):
+                raise RuntimeError(f"MembPull missing packed hot cache for {layer['layer_name']}")
+            if not 0 <= pool_slot < state.topk_num_rows:
+                raise RuntimeError("MembPull hot destination pool slot is out of range")
+            bases = state.topk_main_bases[layer_id]
+        else:
+            if not state.topk_k_bases or not state.topk_v_bases:
+                return ()
+            layer_id = layer["offload_id"]
+            if layer_id >= len(state.topk_k_bases) or layer_id >= len(state.topk_v_bases):
+                raise RuntimeError(f"MembPull missing BF16 hot cache for {layer['layer_name']}")
+            bases = (state.topk_k_bases[layer_id], state.topk_v_bases[layer_id])
+        if len(bases) != len(self._main_components(layer)):
+            raise RuntimeError(f"MembPull main/hot component count mismatch for {layer['layer_name']}")
+        return bases
 
     def _wait_for_dest_blocks(
         self,
@@ -671,44 +769,37 @@ class MembPullReadThread(threading.Thread):
         tail = state.copy_sfa_tail_by_req.get(ext_req_id)
         if tail is None or tail.tail_tokens <= 0:
             return
-        if not state.topk_k_bases or not state.topk_v_bases:
+        hot_bases = self._hot_component_bases(layer, tail.pool_slot)
+        if not hot_bases:
             return
         if state.block_size <= 0 or state.topk_row_tokens <= 0:
             return
         local_idx = tail.tail_block_index - main_start_block
         if local_idx < 0 or local_idx >= len(p_main_block_ids):
             return
-        offload_id = layer["offload_id"]
-        if offload_id >= len(state.topk_k_bases) or offload_id >= len(state.topk_v_bases):
-            raise RuntimeError(f"MembPull fused_copy_sfa tail is missing topk buffer bases for {layer['layer_name']}")
-        p_k_len = int(layer["p_k_len"])
-        p_v_len = int(layer["p_v_len"])
-        if p_k_len % state.block_size or p_v_len % state.block_size:
-            raise RuntimeError(
-                f"MembPull fused_copy_sfa tail requires block-aligned main KV bytes: "
-                f"k={p_k_len}, v={p_v_len}, block_size={state.block_size}"
-            )
-        token_bytes_k = p_k_len // state.block_size
-        token_bytes_v = p_v_len // state.block_size
+        components = self._main_components(layer)
+        if tail.tail_tokens > state.block_size or any(
+            block_bytes % state.block_size for _, _, block_bytes in components
+        ):
+            raise RuntimeError("MembPull tail requires one partial block and block-aligned main KV bytes")
         ring_offset = (tail.tail_block_index % 2) * state.block_size
         dst_token = tail.pool_slot * state.topk_row_tokens + state.topk_hot_tokens + ring_offset
         p_block_id = int(p_main_block_ids[local_idx])
         peer = np.array(
             [
-                int(layer["p_k_base"]) + p_block_id * p_k_len,
-                int(layer["p_v_base"]) + p_block_id * p_v_len,
+                p_base + p_block_id * block_bytes for p_base, _, block_bytes in components
             ],
             dtype=np.int64,
         )
         local = np.array(
             [
-                state.topk_k_bases[offload_id] + dst_token * token_bytes_k,
-                state.topk_v_bases[offload_id] + dst_token * token_bytes_v,
+                base + dst_token * (block_bytes // state.block_size)
+                for base, (_, _, block_bytes) in zip(hot_bases, components)
             ],
             dtype=np.int64,
         )
         length = np.array(
-            [tail.tail_tokens * token_bytes_k, tail.tail_tokens * token_bytes_v],
+            [tail.tail_tokens * (block_bytes // state.block_size) for _, _, block_bytes in components],
             dtype=np.int64,
         )
         peer_chunks.append(peer)
@@ -730,7 +821,8 @@ class MembPullReadThread(threading.Thread):
         dest = state.copy_sfa_tail_by_req.get(ext_req_id)
         if dest is None or not dest.dense or dest.kv_tokens <= 0:
             return
-        if not state.topk_k_bases or not state.topk_v_bases:
+        hot_bases = self._hot_component_bases(layer, dest.pool_slot)
+        if not hot_bases:
             return
         if state.block_size <= 0 or state.topk_row_tokens <= 0:
             return
@@ -739,18 +831,9 @@ class MembPullReadThread(threading.Thread):
                 f"MembPull fused_copy_sfa dense prompt exceeds the row hot region: "
                 f"kv_tokens={dest.kv_tokens}, hot={state.topk_row_tokens - 2 * state.block_size}"
             )
-        offload_id = layer["offload_id"]
-        if offload_id >= len(state.topk_k_bases) or offload_id >= len(state.topk_v_bases):
-            raise RuntimeError(f"MembPull fused_copy_sfa dense is missing topk buffer bases for {layer['layer_name']}")
-        p_k_len = int(layer["p_k_len"])
-        p_v_len = int(layer["p_v_len"])
-        if p_k_len % state.block_size or p_v_len % state.block_size:
-            raise RuntimeError(
-                f"MembPull fused_copy_sfa dense requires block-aligned main KV bytes: "
-                f"k={p_k_len}, v={p_v_len}, block_size={state.block_size}"
-            )
-        token_bytes_k = p_k_len // state.block_size
-        token_bytes_v = p_v_len // state.block_size
+        components = self._main_components(layer)
+        if any(block_bytes % state.block_size for _, _, block_bytes in components):
+            raise RuntimeError("MembPull dense prompt requires block-aligned main KV bytes")
         # Copy every logical block of the prompt into the row's hot region,
         # block b to row offset b*block_size. P may split large requests into
         # chunk handshakes; copy only the blocks this chunk carries (the
@@ -767,10 +850,8 @@ class MembPullReadThread(threading.Thread):
         dst_blocks = np.arange(start, end, dtype=np.int64)
         dst_tokens = dest.pool_slot * state.topk_row_tokens + dst_blocks * state.block_size
         partial = np.minimum(dest.kv_tokens - dst_blocks * state.block_size, state.block_size)
-        for p_base, p_block_len, token_bytes, topk_base in (
-            (int(layer["p_k_base"]), p_k_len, token_bytes_k, state.topk_k_bases[offload_id]),
-            (int(layer["p_v_base"]), p_v_len, token_bytes_v, state.topk_v_bases[offload_id]),
-        ):
+        for (p_base, _, p_block_len), topk_base in zip(components, hot_bases):
+            token_bytes = p_block_len // state.block_size
             # P-side blocks are not contiguous; _coalesce_desc merges only the
             # opportunistically contiguous runs in both address spaces.
             cp, cl, coalesced_lengths = _coalesce_desc(
@@ -781,6 +862,91 @@ class MembPullReadThread(threading.Thread):
             peer_chunks.append(cp)
             local_chunks.append(cl)
             length_chunks.append(coalesced_lengths)
+
+    @staticmethod
+    def _validate_transfer_block_ids(block_ids: list[int], capacity: int | None, label: str) -> None:
+        if any(type(block_id) is not int or block_id < 0 or (capacity is not None and block_id >= capacity)
+               for block_id in block_ids):
+            raise RuntimeError(f"MembPull {label} block id is invalid or outside component capacity")
+
+    def _build_cp_req_descriptors(
+        self, layer, ext_req_id, p_main_ids, p_indexer_ids, want_info,
+        main_start, indexer_start, member, ratio, token_limit,
+    ):
+        state = self._state
+        cp_size, cp_rank = layer["source_cp_size"], layer["source_cp_rank"]
+        if cp_size != state.tp_size * ratio or cp_rank != self.tp_rank * ratio + member:
+            raise ValueError("CP source contributor does not match the deterministic P/D TP manifest")
+        if type(token_limit) is not int or token_limit < 0:
+            raise ValueError("CP read is missing its valid global token endpoint")
+        if state.copy_sfa_tail_by_req.get(ext_req_id) is not None:
+            raise ValueError("CP reconstruction currently requires fused_overlap rather than fused_copy_sfa")
+        destination_main, destination_indexer = self._wait_for_dest_blocks(ext_req_id, layer["layer_name"])
+        capacities = layer["source_block_capacities"]
+        main_count = layer["main_tensor_count"]
+        self._validate_transfer_block_ids(p_main_ids, min(capacities[:main_count]), "CP source main")
+        self._validate_transfer_block_ids(destination_main, state.num_blocks, "CP destination main")
+        self._validate_transfer_block_ids(destination_indexer, state.num_blocks, "CP destination indexer")
+        geometry = dict(
+            destination_block_tokens=state.block_size, cp_size=cp_size, cp_rank=cp_rank,
+            interleave_tokens=layer["cp_interleave_tokens"], token_limit=token_limit,
+        )
+        main_rows = reconstruct_rows(
+            p_main_ids, main_start, destination_main,
+            source_block_tokens=layer["source_block_tokens"][0], replicated=False, **geometry,
+        )
+        local, peer, lengths = [], [], []
+
+        def append(rows, p_base, p_stride, d_base, row_bytes):
+            if not rows:
+                return
+            p = np.array([p_base + s * p_stride + so * row_bytes for s, so, _, _, _ in rows], dtype=np.int64)
+            d = np.array([d_base + b * state.block_size * row_bytes + off * row_bytes
+                          for _, _, b, off, _ in rows], dtype=np.int64)
+            n = np.array([count * row_bytes for *_, count in rows], dtype=np.int64)
+            p, d, n = _coalesce_desc(p, d, n)
+            peer.extend(p.tolist())
+            local.extend(d.tolist())
+            lengths.extend(n.tolist())
+
+        for component, (p_base, d_base, block_bytes) in enumerate(self._main_components(layer)):
+            source_tokens = layer["source_block_tokens"][component]
+            if d_base is None or block_bytes % source_tokens:
+                raise ValueError("Invalid CP main component row size")
+            row_bytes = block_bytes // source_tokens
+            if block_bytes != state.block_size * row_bytes:
+                raise ValueError("CP main P/D physical block widths must match")
+            append(main_rows, p_base, block_bytes, d_base, row_bytes)
+        indexer_rows = []
+        indexer = layer["indexer"]
+        if indexer is not None:
+            self._validate_transfer_block_ids(p_indexer_ids, min(capacities[main_count:]), "CP source indexer")
+            indexer_rows = reconstruct_rows(
+                p_indexer_ids, indexer_start, destination_indexer,
+                source_block_tokens=layer["source_block_tokens"][main_count], replicated=True, **geometry,
+            )
+            global_start = indexer_start * layer["source_block_tokens"][main_count] * cp_size // state.block_size
+            lo, hi = _tp_block_range(len(indexer_rows), member, ratio, global_start)
+            indexer_rows = indexer_rows[lo:hi]
+            if indexer["block_len"] % state.block_size:
+                raise ValueError("Invalid CP replicated indexer row size")
+            append(indexer_rows, indexer["p_dsa_base"], indexer["source_block_len"],
+                   indexer["d_base"], indexer["block_len"] // state.block_size)
+            scale = layer["scale"]
+            if scale is not None:
+                if "error" in scale or scale["block_len"] % state.block_size:
+                    raise ValueError("Invalid CP replicated indexer scale layout")
+                append(indexer_rows, scale["p_scale_base"], scale["source_block_len"],
+                       scale["d_scale_base"], scale["block_len"] // state.block_size)
+        info = None
+        if want_info:
+            info = dict(
+                layer_name=layer["layer_name"], ext_req_id=ext_req_id, pool_idx=layer["pool_idx"],
+                n_main=len(main_rows), n_indexer=len(indexer_rows),
+                d_main_ids=[row[2] for row in main_rows], d_indexer_ids=[row[2] for row in indexer_rows],
+                num_transfers=len(local), atomic_transfers=len(main_rows) * main_count + len(indexer_rows),
+            )
+        return local, peer, lengths, info
 
     def _build_req_descriptors(
         self,
@@ -793,12 +959,29 @@ class MembPullReadThread(threading.Thread):
         indexer_start_block: int = 0,
         group_member_idx: int = 0,
         ratio: int = 1,
+        token_limit: int | None = None,
     ) -> tuple[list[int], list[int], list[int], dict[str, Any] | None]:
         state = self._state
         layer_name = layer["layer_name"]
+        if layer.get("source_cp_size", 1) > 1:
+            return self._build_cp_req_descriptors(
+                layer, ext_req_id, p_main_block_ids, p_indexer_block_ids, want_info,
+                main_start_block, indexer_start_block, group_member_idx, ratio, token_limit,
+            )
+        if any(type(offset) is not int or offset < 0 for offset in (main_start_block, indexer_start_block)):
+            raise RuntimeError("MembPull block offset must be a nonnegative integer")
+        source_capacities = layer.get("source_block_capacities")
+        main_count = layer.get("main_tensor_count", len(self._main_components(layer)))
+        self._validate_transfer_block_ids(
+            p_main_block_ids, min(source_capacities[:main_count]) if source_capacities else None, "source main",
+        )
+        indexer_capacity = min(source_capacities[main_count:]) if source_capacities and layer["indexer"] else None
+        self._validate_transfer_block_ids(p_indexer_block_ids, indexer_capacity, "source indexer")
 
         dest = self._wait_for_dest_blocks(ext_req_id, layer_name)
         all_d_main_ids, all_d_indexer_ids = dest
+        self._validate_transfer_block_ids(all_d_main_ids, state.num_blocks, "destination main")
+        self._validate_transfer_block_ids(all_d_indexer_ids, state.num_blocks, "destination indexer")
         # Only the group's first contributor (group_member_idx == 0) pulls main; the rest
         # skip it entirely. P broadcasts the full p_main_block_ids to every contributor, so
         # resolve/validate the main destination range only for the one that actually pulls
@@ -841,8 +1024,7 @@ class MembPullReadThread(threading.Thread):
         if not p_main_block_ids and not p_indexer_block_ids:
             raise RuntimeError(f"MembPull source block ids are empty for {layer_name}")
 
-        p_k_base, p_v_base = layer["p_k_base"], layer["p_v_base"]
-        p_k_len, p_v_len = layer["p_k_len"], layer["p_v_len"]
+        components = self._main_components(layer)
         # Tail D2D uses the unsliced P main list: every D rank needs the last
         # incomplete block even when it does not own that CPU-pool range.
         p_main_block_ids_for_tail = p_main_block_ids
@@ -855,7 +1037,7 @@ class MembPullReadThread(threading.Thread):
 
         # Main MLA is replicated across P ranks and already split across D TP; only the
         # group's first contributor pulls it, so it is neither duplicated nor fine-split.
-        pull_main = layer["k_cpu_ptr"] is not None and layer["v_cpu_ptr"] is not None and group_member_idx == 0
+        pull_main = all(cpu_ptr is not None for _, cpu_ptr, _ in components) and group_member_idx == 0
         if pull_main and len(p_main_block_ids) != len(d_main_ids):
             raise RuntimeError(
                 f"MembPull main block count mismatch for req {ext_req_id}: "
@@ -874,24 +1056,15 @@ class MembPullReadThread(threading.Thread):
         if n_main:
             p_main = np.array(p_main_block_ids, dtype=np.int64)
             d_main = np.array(d_main_ids, dtype=np.int64)
-            len_k: np.ndarray = np.full(n_main, p_k_len, dtype=np.int64)
-            len_v: np.ndarray = np.full(n_main, p_v_len, dtype=np.int64)
-            cp, cl, coalesced_lengths = _coalesce_desc(
-                p_k_base + p_main * p_k_len,
-                layer["k_cpu_ptr"] + d_main * p_k_len,
-                len_k,
-            )
-            peer_chunks.append(cp)
-            local_chunks.append(cl)
-            length_chunks.append(coalesced_lengths)
-            cp, cl, coalesced_lengths = _coalesce_desc(
-                p_v_base + p_main * p_v_len,
-                layer["v_cpu_ptr"] + d_main * p_v_len,
-                len_v,
-            )
-            peer_chunks.append(cp)
-            local_chunks.append(cl)
-            length_chunks.append(coalesced_lengths)
+            for p_base, cpu_ptr, block_bytes in components:
+                cp, cl, coalesced_lengths = _coalesce_desc(
+                    p_base + p_main * block_bytes,
+                    cpu_ptr + d_main * block_bytes,
+                    np.full(n_main, block_bytes, dtype=np.int64),
+                )
+                peer_chunks.append(cp)
+                local_chunks.append(cl)
+                length_chunks.append(coalesced_lengths)
 
         idx = layer["indexer"]
         if idx is not None and len(p_indexer_block_ids) != len(d_indexer_ids):
@@ -1010,7 +1183,7 @@ class MembPullReadThread(threading.Thread):
                 "n_main": n_main,
                 "n_indexer": n_indexer,
                 "num_transfers": len(local_ptrs),
-                "atomic_transfers": 2 * n_main + n_indexer,
+                "atomic_transfers": len(components) * n_main + n_indexer * (1 + int(scale is not None)),
             }
         return local_ptrs, peer_ptrs, lengths, info
 
@@ -1052,13 +1225,9 @@ class MembPullReadThread(threading.Thread):
         all_peer_ptrs: list[int] = []
         all_lengths: list[int] = []
         read_infos: list[dict[str, Any]] = []
-        for (
-            ext_req_id,
-            p_main_block_ids,
-            p_indexer_block_ids,
-            main_start_block,
-            indexer_start_block,
-        ) in read_reqs:
+        for entry in read_reqs:
+            ext_req_id, p_main_block_ids, p_indexer_block_ids, main_start_block, indexer_start_block = entry[:5]
+            token_limit = entry[5] if len(entry) > 5 else None
             local_ptrs, peer_ptrs, lengths, read_info = self._build_req_descriptors(
                 layer,
                 ext_req_id,
@@ -1069,8 +1238,11 @@ class MembPullReadThread(threading.Thread):
                 indexer_start_block,
                 group_member_idx,
                 ratio,
+                token_limit,
             )
             if not local_ptrs:
+                if layer.get("source_cp_size", 1) > 1:
+                    continue
                 owned_main_start, owned_main_end = _tp_block_range(
                     len(p_main_block_ids),
                     self.tp_rank,
@@ -1079,8 +1251,7 @@ class MembPullReadThread(threading.Thread):
                 )
                 owns_requested_main = (
                     group_member_idx == 0
-                    and layer["k_cpu_ptr"] is not None
-                    and layer["v_cpu_ptr"] is not None
+                    and all(cpu_ptr is not None for _, cpu_ptr, _ in self._main_components(layer))
                     and owned_main_end > owned_main_start
                 )
                 owns_requested_indexer = (

@@ -260,6 +260,7 @@ def test_lim_consumes_shared_state_without_modifying_it(draft_index):
         ("lim_misses", (3,)),
         ("copy_sfa_reuse_logical_lens", (3,)),
         ("copy_sfa_reuse_cache_tokens", (3,)),
+        ("copy_sfa_reuse_query_ends", (3,)),
     ):
         setattr(impl, name, torch.full(shape, -999, dtype=torch.int32, device="npu"))
     impl.lim_reuse_request_count = 0
@@ -279,6 +280,7 @@ def test_lim_consumes_shared_state_without_modifying_it(draft_index):
         assert impl.lim_reuse_request_count == 3
         assert impl.copy_sfa_reuse_logical_lens.cpu().tolist() == [8192, 500, 0]
         assert impl.copy_sfa_reuse_cache_tokens.cpu().tolist() == [8192, 0, 2048]
+        assert torch.equal(impl.copy_sfa_reuse_query_ends, metadata.copy_sfa_query_ends)
     else:
         assert impl.lim_reuse_request_count == 0
         assert impl.copy_sfa_reuse_logical_lens.cpu().tolist() == [-999] * 3
