@@ -222,6 +222,17 @@ class KVPoolWorker:
         self._extra_config = extra_config
         self.use_layerwise = use_layerwise
         self.kv_role = vllm_config.kv_transfer_config.kv_role
+        sparse_offload = vllm_config.additional_config.get("sparse_kv_offload_config", {})
+        if (
+            self.kv_role == "kv_consumer"
+            and sparse_offload.get("enabled", False)
+            and (extra_config.get("consumer_is_to_load", False) or extra_config.get("consumer_is_to_put", False))
+        ):
+            raise ValueError(
+                "Sparse KV offload does not support direct AscendStore consumer reads/writes. "
+                "Keep consumer_is_to_load and consumer_is_to_put false and receive KV "
+                "through the PD connector; pool prefix reuse remains on Prefill."
+            )
         self.load_async = extra_config.get("load_async", False)
         self._save_disabled = threading.Event()
         self._step_load_keys: set[str] = set()
@@ -1208,6 +1219,22 @@ class KVPoolWorker:
         )
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        if (
+            self.kv_role == "kv_consumer"
+            and not self.use_layerwise
+            and not self.consumer_is_to_put
+            and not self._extra_config.get("consumer_is_to_load", False)
+        ):
+            # In pooled PD this child can be metadata-only: the sibling PD
+            # connector owns the receive buffers. In particular, sparse
+            # offload tuples contain host owners, None views and top-k scratch,
+            # none of which this inactive data plane should interpret/register.
+            logger.info(
+                "AscendStore passive consumer: skip KV buffer registration "
+                "(consumer_is_to_load=false, consumer_is_to_put=false, tp_rank=%s)",
+                self.tp_rank,
+            )
+            return
         draft_names = getattr(self, "_dspark_draft_layer_names", ())
         draft_caches = {name: cache for name, cache in kv_caches.items() if name in draft_names}
         if draft_names:

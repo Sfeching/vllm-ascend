@@ -23,6 +23,11 @@ model families:
 
 Other sparse-attention models have not been validated.
 
+The GLM-5.3 BF16 deployment with resident Prefill KV, sparse Decode offload
+and an external Prefill prefix pool is documented separately in
+[GLM-5.3 BF16 pooled PD deployment](../../developer_guide/glm53_bf16_pooled_pd.md).
+Its validation does not cover packed C8 serving.
+
 For the optional fused-overlap framework controls and their validation scope,
 see [FSA framework optimizations](../../developer_guide/fsa_framework_optimizations.md).
 
@@ -187,3 +192,23 @@ python examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_exa
 
 For multi-node deployment, advertise reachable addresses instead of
 `0.0.0.0`. Send inference requests to the proxy port (`9000` in this example).
+
+## 5. External Prefix Pool with Sparse Decode Offload
+
+A standalone MemCache provider can run on both Prefill and Decode hosts.
+Providers contribute DRAM to the shared Prefill prefix pool independently of
+the Decode sparse host KV allocation. Set engine-local DRAM to `0GB` and
+allocate shared DRAM in the standalone providers.
+
+Use `MultiConnector` on both roles: `SfaRemoteD2HConnector` owns the layerwise
+PD transfer, while `AscendStoreConnector` stores and loads Prefill prefixes.
+On sparse Decode, the AscendStore entry must be a passive `kv_consumer` with
+`consumer_is_to_load=false`, `consumer_is_to_put=false` and
+`use_layerwise=false`. It skips unused cache registration; the PD connector
+still registers and receives the sparse KV buffers.
+
+Direct AscendStore load or put on a sparse Decode consumer is unsupported and
+is rejected before transfer initialization. Do not enable those flags to
+make a Decode host contribute shared capacity: start a separate provider.
+Set `--kv-cache-dtype bfloat16` explicitly on both roles. INT8 indexer KV is
+configured independently and does not change the main KV layout.
