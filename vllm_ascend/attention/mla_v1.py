@@ -35,6 +35,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     is_pcp_decode_sharding_enabled,
 )
+from vllm_ascend.attention.dspark_history_window import restrict_draft_history
 from vllm_ascend.attention.flashmla import (
     FLASHMLA_QK_DIM,
     FLASHMLA_V_DIM,
@@ -2916,6 +2917,13 @@ class AscendMLAImpl(MLAAttentionImpl):
             "actual_seq_qlen": actual_seq_lengths,
             "actual_seq_kvlen": decode_meta.seq_lens_list,
         }
+        draft_history_window = getattr(self, "draft_history_window", 0)
+        if draft_history_window:
+            if _EXTRA_CTX.capturing or self.fa_quant_layer or self.enable_kv_nz or self.use_dcp or attn_metadata.causal:
+                raise ValueError(
+                    "GLM draft_history_window requires eager, non-causal ND MLA without DCP or quantized draft KV."
+                )
+            common_kwargs = restrict_draft_history(common_kwargs, draft_history_window)
         window_args = {}
         if getattr(self, "sliding_window", None) is not None:
             # The training window includes the current key. FIA pre_tokens

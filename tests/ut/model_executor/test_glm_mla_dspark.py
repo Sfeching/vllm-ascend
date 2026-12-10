@@ -51,7 +51,8 @@ def test_full_mla_draft_block_is_bidirectional(sliding_window_non_causal):
 
 
 @pytest.mark.parametrize("sliding", [False, True])
-def test_mla_cache_spec_matches_query_metadata(monkeypatch, sliding):
+@pytest.mark.parametrize("history_window", [None, 0, 2048])
+def test_mla_cache_spec_matches_query_metadata(monkeypatch, sliding, history_window):
     config = SimpleNamespace(
         hidden_size=32,
         num_attention_heads=4,
@@ -68,7 +69,9 @@ def test_mla_cache_spec_matches_query_metadata(monkeypatch, sliding):
         sliding_window=2048,
         sliding_window_non_causal=False,
     )
-    attention = SimpleNamespace()
+    if history_window is not None:
+        config.draft_history_window = history_window
+    attention = SimpleNamespace(impl=SimpleNamespace())
     model = Glm5DSparkMLAAttention.__new__(Glm5DSparkMLAAttention)
     nn.Module.__init__(model)
     for name in ("DeepSeekV2FusedQkvAProjLinear", "ColumnParallelLinear", "RowParallelLinear", "RMSNorm"):
@@ -87,6 +90,8 @@ def test_mla_cache_spec_matches_query_metadata(monkeypatch, sliding):
     assert initialize.call_args.kwargs.get("sliding_window") == (2048 if sliding else None)
     assert model.attn is attention
     assert model.attn.is_draft_layer
+    expected_window = 2048 if history_window is None else history_window
+    assert model.attn.impl.draft_history_window == (0 if sliding else expected_window)
 
 
 def test_aux_projection_preserves_order_not_mean_pooling():

@@ -59,6 +59,13 @@ class Glm5DSparkMLAAttention(DeepseekV2MLAAttention):
         )
         self.attn = self.mla_attn.mla_attn
         self.attn.is_draft_layer = True
+        # Full DSpark blocks keep their bidirectional query tokens, but read
+        # only recent target history. Zero restores the exported full-history
+        # behavior for an explicit baseline; this is not causal sliding_window.
+        history_window = getattr(config, "draft_history_window", 2048)
+        if type(history_window) is not int or history_window < 0:
+            raise ValueError("GLM DSpark draft_history_window must be a nonnegative integer.")
+        self.attn.impl.draft_history_window = 0 if sliding else history_window
 
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         return super().forward(positions, hidden_states, llama_4_scaling=None)

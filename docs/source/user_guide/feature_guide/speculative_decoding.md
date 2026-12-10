@@ -550,6 +550,38 @@ Check the effect with the server log: `SpecDecoding metrics: Mean acceptance
 length: ...` lines report the acceptance per interval — compare runs with the
 window off and on under your real workload before settling on a value.
 
+### GLM MLA DSpark 的精确历史读窗
+
+GLM MLA DSpark 的 `full_attention` 草稿层支持独立的
+`draft_history_window` 配置。它位于草稿权重 `config.json` 的
+`transformer_layer_config` 内，默认值为 `2048`：
+
+```json
+{
+    "transformer_layer_config": {
+        "draft_history_window": 2048
+    }
+}
+```
+
+以上只展示新增字段；修改现有配置时应保留其他字段。显式设置为 `0` 可恢复
+全历史读取。该配置与前面的 MRV1 `additional_config.draft_window_size`
+入口不同，不会强制切换 `VLLM_KV_CACHE_LAYOUT`。
+
+设本次实际 KV 总长为 `L`，当前草稿块宽为 `Q`，窗口为 `W`。所有 query
+共用历史起点 `max(0, L - Q - W)`，可见范围包含最近 `W` 行历史和整个当前
+草稿块。当前块保持双向可见，窗口边界不随块内 query 位置移动。首个保留页
+中超出窗口的行在 softmax 前被 mask 排除，剩余位置重新归一化；历史不足
+`W` 时沿用原始注意力参数。
+
+已验证范围为 V2、eager、非因果 ND MLA、BF16 草稿 KV、无 DCP。启用读窗
+时不支持图捕获、NZ、量化草稿 KV 或因果草稿注意力。已有
+`sliding_attention` 层继续使用其原生滑窗配置，不叠加此历史读窗。
+
+此方案只改变草稿读侧；目标模型注意力、绝对位置、KV 写入和候选数量保持
+原样，完整历史 KV 仍分配并保留。接受率改善不能替代长输出一致性和任务
+质量验收，应使用相同请求比较 `0` 与 `2048` 两组配置。
+
 ## Speculating using Suffix Decoding
 
 The following code configures vLLM to use speculative decoding where proposals are generated using Suffix Decoding [(SuffixDecoding: Extreme Speculative Decoding for Emerging AI Applications)](https://arxiv.org/abs/2411.04975).
