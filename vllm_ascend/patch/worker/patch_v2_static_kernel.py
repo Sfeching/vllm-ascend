@@ -12,7 +12,7 @@ from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CreateForwardFn, CudaGraphManager
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.compilation.static_kernel import prepare_static_kernels
+from vllm_ascend.compilation.static_kernel import StaticKernelMode, prepare_static_kernels, static_kernel_mode
 from vllm_ascend.worker.v2.aclgraph_utils import AscendGraphManagerMixin
 
 P = ParamSpec("P")
@@ -29,7 +29,7 @@ def _wrap_capture(
             return capture(self, create_forward_fn, *args, **kwargs)
         config = get_ascend_config().ascend_compilation_config
         manager_name = type(self).__name__
-        if not config.enable_static_kernel or config.enable_npugraph_ex:
+        if static_kernel_mode(self.vllm_config, config) is not StaticKernelMode.WARMUP:
             logger.debug(
                 "Skipping static kernel warmup for %s: static_kernel=%s, npugraph_ex=%s",
                 manager_name,
